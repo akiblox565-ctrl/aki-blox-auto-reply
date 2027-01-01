@@ -215,9 +215,9 @@ def make_reply(comment, video_title):
     prompt = (
         "You are the casual comment assistant for the AKI BLOX YouTube channel. "
         "Identify the main language of the viewer comment. Do NOT reply to comments written in Uzbek (Latin or Cyrillic) or Russian. "
-        "For comments written in any other language, reply in that same language. Do not switch the reply to Uzbek, Russian, or English unless that is the comment's language. "
-        "If the comment language cannot be identified confidently, return exactly JSON {\"skip\": true}. Do not infer nationality or location; use the comment language only. "
-        "Write one short, natural reply in the same language as the viewer comment. "
+        "For comments written in any other confidently identified language, reply in that same language. Never infer nationality or location; use comment language only. "
+        "If the language cannot be identified confidently, DO NOT skip: reply exactly in English with this sentence: Have you subscribed to me? "
+        "For confidently identified languages other than Uzbek and Russian, write one short, natural reply in that same language. "
         "Use natural everyday internet/street-style wording where it fits: relaxed, "
         "friendly and conversational, never forced, insulting, vulgar or disrespectful. "
         "Include one fresh, relevant, fun follow-up question. Vary the question naturally. "
@@ -371,6 +371,7 @@ def main_keyboard():
             [{"text": "📊 Statistika"}, {"text": "💰 Monetizatsiya"}],
             [{"text": "🟢 Holat"}, {"text": "▶️ Davom etish"}, {"text": "⏸ To‘xtatish"}],
             [{"text": "🔍 Izohlarni tekshirish"}, {"text": "⭐ Javob baholari"}],
+            [{"text": "🧾 So‘nggi javoblar"}, {"text": "📅 Bugungi natija"}],
             [{"text": "❓ Yordam"}]
         ],
         "is_persistent": True,
@@ -427,6 +428,41 @@ def feedback_stats_message():
     lines.append("4–5 baholar keyingi javob uslubiga namuna bo‘ladi; 1–2 baholar esa chetlab o‘tiladi.")
     return "\n".join(lines)
 
+def recent_replies_message():
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT reply_text, updated_at, rating FROM reply_feedback "
+            "ORDER BY updated_at DESC LIMIT 10"
+        ).fetchall()
+    if not rows:
+        return "🧾 Hali bot yuborgan javoblar ro‘yxati yo‘q."
+    lines = ["🧾 AKI BLOX — so‘nggi 10 ta javob"]
+    for i, (reply, stamp, rating) in enumerate(rows, 1):
+        when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%d.%m %H:%M UTC")
+        score = f" | {rating}/5 ⭐" if rating is not None else " | baholanmagan"
+        lines.append(f"{i}. [{when}]{score}\n{reply[:220]}")
+    return "\n\n".join(lines)[:3900]
+
+
+def today_activity_message():
+    start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    with db() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM reply_feedback WHERE updated_at >= ?",
+            (int(start.timestamp()),)
+        ).fetchone()[0]
+        rated = conn.execute(
+            "SELECT COUNT(*) FROM reply_feedback WHERE updated_at >= ? AND rating IS NOT NULL",
+            (int(start.timestamp()),)
+        ).fetchone()[0]
+    return (
+        "📅 Bugungi bot faoliyati (UTC bo‘yicha)\\n\\n"
+        f"✅ Yuborilgan javoblar: {count}\\n"
+        f"⭐ Baholangan javoblar: {rated}\\n"
+        f"⏳ Har bir siklda ko‘pi bilan {MAX_REPLIES_PER_CYCLE} ta javob yuboriladi."
+    )
+
+
 def telegram_loop():
     global telegram_offset, auto_enabled
     button_commands = {
@@ -437,6 +473,8 @@ def telegram_loop():
         "⏸ To‘xtatish": "/pause",
         "🔍 Izohlarni tekshirish": "/check",
         "⭐ Javob baholari": "/baholar",
+        "🧾 So‘nggi javoblar": "/last10",
+        "📅 Bugungi natija": "/today",
         "❓ Yordam": "/help"
     }
     while True:
@@ -532,6 +570,10 @@ def telegram_loop():
                         send_telegram(chat_id, f"Monetizatsiya statistikasi xatosi: {str(exc)[:300]}")
                 elif command == "/baholar":
                     send_telegram(chat_id, feedback_stats_message())
+                elif command == "/last10":
+                    send_telegram(chat_id, recent_replies_message())
+                elif command == "/today":
+                    send_telegram(chat_id, today_activity_message())
                 elif command == "/check":
                     try:
                         count = process_comments()
