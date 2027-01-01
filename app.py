@@ -5,6 +5,8 @@ import threading
 import sqlite3
 import logging
 import requests
+import json
+import re
 from flask import Flask, redirect, request, session, render_template_string
 from google_auth_oauthlib.flow import Flow
 from google.oauth2.credentials import Credentials
@@ -30,6 +32,11 @@ telegram_offset = 0
 def db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("CREATE TABLE IF NOT EXISTS replied (comment_id TEXT PRIMARY KEY, replied_at INTEGER)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS reply_feedback ("
+        "comment_id TEXT PRIMARY KEY, reply_text TEXT NOT NULL, "
+        "rating INTEGER, updated_at INTEGER NOT NULL)"
+    )
     return conn
 
 def was_replied(comment_id):
@@ -39,6 +46,43 @@ def was_replied(comment_id):
 def mark_replied(comment_id):
     with db() as conn:
         conn.execute("INSERT OR IGNORE INTO replied VALUES (?, ?)", (comment_id, int(time.time())))
+
+def save_pending_feedback(comment_id, reply_text):
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO reply_feedback (comment_id, reply_text, rating, updated_at) "
+            "VALUES (?, ?, NULL, ?)",
+            (comment_id, reply_text[:500], int(time.time()))
+        )
+
+def save_feedback(comment_id, rating):
+    with db() as conn:
+        conn.execute(
+            "UPDATE reply_feedback SET rating=?, updated_at=? WHERE comment_id=?",
+            (rating, int(time.time()), comment_id)
+        )
+
+def feedback_guidance():
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT rating, reply_text FROM reply_feedback "
+            "WHERE rating IS NOT NULL ORDER BY updated_at DESC LIMIT 20"
+        ).fetchall()
+    if not rows:
+        return "There is no owner rating feedback yet. Use your best natural conversational style."
+    good = [reply for rating, reply in rows if rating >= 4 and reply]
+    poor = [reply for rating, reply in rows if rating <= 2 and reply]
+    parts = ["The channel owner rates your replies from 1 to 5. Use this feedback to improve future style."]
+    if good:
+        parts.append("HIGH-RATED reply style examples to learn from (do not copy verbatim): " +
+                     " | ".join(reply[:160] for reply in good[:3]))
+    if poor:
+        parts.append("LOW-RATED reply examples/styles to avoid: " +
+                     " | ".join(reply[:160] for reply in poor[:3]))
+    average = sum(rating for rating, _ in rows) / len(rows)
+    parts.append(f"Recent owner rating average: {average:.1f}/5 across {len(rows)} rated replies.")
+    return " ".join(parts)
+
 
 def oauth_flow():
     client_id = os.getenv("GOOGLE_CLIENT_ID")
@@ -167,20 +211,26 @@ def make_reply(comment, video_title):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY sozlanmagan.")
+    guidance = feedback_guidance()
     prompt = (
         "You are the casual comment assistant for the AKI BLOX YouTube channel. "
         "First identify the main language of the viewer comment. If it is Uzbek "
         "(Latin or Cyrillic, including mixed comments where Uzbek is the main language), "
-        "return exactly SKIP and do not write a reply. Do not translate Uzbek comments. "
-        "For all other languages, reply in the same language as the viewer. "
+        "return exactly JSON {\"skip\": true}; do not reply to Uzbek-language comments. "
+        "For all other languages, write one short reply in the same language as the viewer. "
         "Use natural everyday internet/street-style wording where it fits: relaxed, "
         "friendly and conversational, never forced, insulting, vulgar or disrespectful. "
-        "Write one short, specific reply and include one fresh, relevant, fun follow-up "
-        "question that encourages conversation. Vary the question naturally; do not reuse "
-        "generic templates. Never ask for personal information. Do not claim to be the "
-        "channel owner, include links, hashtags or repetitive promotion. If the comment "
-        "is abusive, spam, contains personal data, or is unsafe, return exactly SKIP. "
-        "Maximum 220 characters.\n"
+        "Include one fresh, relevant, fun follow-up question. Vary the question naturally. "
+        "Never ask for personal information. Do not claim to be the channel owner, include "
+        "links, hashtags or repetitive promotion. Skip abusive, spam, personal-data or unsafe "
+        "comments by returning {\"skip\": true}. "
+        "Also translate the viewer's comment into natural Uzbek and translate your reply "
+        "into natural Uzbek. Do not change the meaning. "
+        "Return ONLY valid JSON with exactly these keys: "
+        "{\"skip\": false, \"reply\": \"...\", \"comment_uz\": \"...\", \"reply_uz\": \"...\"}. "
+        "Keep reply under 220 characters; each translation under 900 characters. "
+        "No Markdown fences or extra explanation.\n"
+        f"Owner feedback: {guidance}\n"
         f"Video title: {video_title[:180]}\nViewer comment: {comment[:1000]}"
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
@@ -188,15 +238,31 @@ def make_reply(comment, video_title):
         url,
         params={"key": api_key},
         json={"contents": [{"parts": [{"text": prompt}]}],
-              "generationConfig": {"temperature": 0.8, "maxOutputTokens": 160}},
-        timeout=30
+              "generationConfig": {"temperature": 0.8, "maxOutputTokens": 500}},
+        timeout=40
     )
     response.raise_for_status()
     data = response.json()
-    text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    if text.upper() == "SKIP":
+    raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    raw = raw.replace(chr(96) * 3 + "json", "").replace(chr(96) * 3, "").strip()
+    try:
+        result = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        log.warning("Gemini returned invalid JSON for a comment; skipping safely.")
         return None
-    return text[:500]
+    if result.get("skip") is True:
+        return None
+    reply = str(result.get("reply", "")).strip()
+    comment_uz = str(result.get("comment_uz", "")).strip()
+    reply_uz = str(result.get("reply_uz", "")).strip()
+    if not reply or not comment_uz or not reply_uz:
+        log.warning("Gemini reply or Uzbek translation is missing; skipping safely.")
+        return None
+    return {
+        "reply": reply[:220],
+        "comment_uz": comment_uz[:900],
+        "reply_uz": reply_uz[:900]
+    }
 
 def process_comments():
     youtube = youtube_client()
@@ -230,54 +296,126 @@ def process_comments():
             continue
         if age_seconds < MIN_COMMENT_AGE_SECONDS:
             continue
-        text = (snippet.get("textDisplay") or snippet.get("textOriginal") or "").strip()
+        comment_text = (snippet.get("textDisplay") or snippet.get("textOriginal") or "").strip()
         video_id = snippet.get("videoId")
-        if not text or not video_id:
+        if not comment_text or not video_id:
             continue
         video = youtube.videos().list(part="snippet", id=video_id).execute()
         items = video.get("items", [])
         title = items[0]["snippet"]["title"] if items else "AKI BLOX video"
-        reply = make_reply(text, title)
-        if not reply:
+        result_data = make_reply(comment_text, title)
+        if not result_data:
             mark_replied(comment_id)
             continue
+        reply = result_data["reply"]
         youtube.comments().insert(
             part="snippet",
             body={"snippet": {"parentId": comment_id, "textOriginal": reply}}
         ).execute()
         mark_replied(comment_id)
+        save_pending_feedback(comment_id, reply)
         sent += 1
         log.info("Replied to comment %s", comment_id)
-        # Notify the channel owner in Telegram after YouTube confirms the reply.
         admin_chat_id = os.getenv("TELEGRAM_ADMIN_ID", "")
         if admin_chat_id:
             author = snippet.get("authorDisplayName", "YouTube foydalanuvchisi")
             notice = (
-                "✅ AKI BLOX — yangi javob yuborildi\n\n"
-                f"🎬 Video: {title[:180]}\n"
-                f"👤 Muallif: {author[:100]}\n"
-                f"💬 Izoh: {text[:900]}\n"
-                f"🤖 Bot javobi: {reply[:900]}"
+                "✅ AKI BLOX — YouTube’da javob yuborildi\n\n"
+                f"🎬 Video: {title[:150]}\n"
+                f"👤 Muallif: {author[:80]}\n\n"
+                f"💬 Asl izoh:\n{comment_text[:650]}\n\n"
+                f"🇺🇿 Izohning o‘zbekcha tarjimasi:\n{result_data['comment_uz'][:700]}\n\n"
+                f"🤖 Bot yuborgan javob:\n{reply[:500]}\n\n"
+                f"🇺🇿 Javobning o‘zbekcha tarjimasi:\n{result_data['reply_uz'][:700]}\n\n"
+                "⭐ Javob sifatini 1 dan 5 gacha baholang:"
             )
-            send_telegram(admin_chat_id, notice[:3900])
+            rating_markup = {
+                "inline_keyboard": [[
+                    {"text": "1 ⭐", "callback_data": f"rate:{comment_id}:1"},
+                    {"text": "2 ⭐", "callback_data": f"rate:{comment_id}:2"},
+                    {"text": "3 ⭐", "callback_data": f"rate:{comment_id}:3"},
+                    {"text": "4 ⭐", "callback_data": f"rate:{comment_id}:4"},
+                    {"text": "5 ⭐", "callback_data": f"rate:{comment_id}:5"}
+                ]]
+            }
+            send_telegram(admin_chat_id, notice[:3900], reply_markup=rating_markup)
         time.sleep(2)
     return sent
 
-def send_telegram(chat_id, text):
+def main_keyboard():
+    return {
+        "keyboard": [
+            [{"text": "📊 Statistika"}, {"text": "💰 Monetizatsiya"}],
+            [{"text": "🟢 Holat"}, {"text": "▶️ Davom etish"}, {"text": "⏸ To‘xtatish"}],
+            [{"text": "🔍 Izohlarni tekshirish"}, {"text": "⭐ Javob baholari"}],
+            [{"text": "❓ Yordam"}]
+        ],
+        "is_persistent": True,
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+        "input_field_placeholder": "AKI BLOX botini boshqarish..."
+    }
+
+def send_telegram(chat_id, text, reply_markup=None, include_main_keyboard=True):
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         return
+    if reply_markup is None and include_main_keyboard:
+        reply_markup = main_keyboard()
+    payload = {"chat_id": chat_id, "text": text}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     try:
         requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
+            json=payload,
             timeout=15
         ).raise_for_status()
     except Exception:
         log.exception("Telegram message failed")
 
+def answer_callback(callback_id, text):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+            json={"callback_query_id": callback_id, "text": text[:180]},
+            timeout=10
+        ).raise_for_status()
+    except Exception:
+        log.exception("Telegram callback answer failed")
+
+def feedback_stats_message():
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT rating, COUNT(*) FROM reply_feedback "
+            "WHERE rating IS NOT NULL GROUP BY rating ORDER BY rating"
+        ).fetchall()
+    if not rows:
+        return "⭐ Hali baholangan javob yo‘q. Har bir javob ostidagi 1–5 tugmasidan foydalaning."
+    counts = {int(rating): count for rating, count in rows}
+    total = sum(counts.values())
+    average = sum(rating * count for rating, count in counts.items()) / total
+    lines = ["⭐ AKI BLOX javoblari bahosi", f"📊 O‘rtacha: {average:.1f}/5", f"🧾 Baholangan javoblar: {total}"]
+    for rating in range(5, 0, -1):
+        lines.append(f"{rating} ⭐: {counts.get(rating, 0)} ta")
+    lines.append("4–5 baholar keyingi javob uslubiga namuna bo‘ladi; 1–2 baholar esa chetlab o‘tiladi.")
+    return "\n".join(lines)
+
 def telegram_loop():
     global telegram_offset, auto_enabled
+    button_commands = {
+        "📊 Statistika": "/stats",
+        "💰 Monetizatsiya": "/monetizatsiya",
+        "🟢 Holat": "/status",
+        "▶️ Davom etish": "/resume",
+        "⏸ To‘xtatish": "/pause",
+        "🔍 Izohlarni tekshirish": "/check",
+        "⭐ Javob baholari": "/baholar",
+        "❓ Yordam": "/help"
+    }
     while True:
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         if not token:
@@ -291,18 +429,62 @@ def telegram_loop():
             ).json()
             for update in data.get("result", []):
                 telegram_offset = update["update_id"] + 1
+                admin_id = os.getenv("TELEGRAM_ADMIN_ID", "")
+
+                callback = update.get("callback_query")
+                if callback:
+                    callback_message = callback.get("message") or {}
+                    callback_chat_id = str(callback_message.get("chat", {}).get("id", ""))
+                    callback_data = str(callback.get("data", ""))
+                    if not admin_id or callback_chat_id != admin_id:
+                        answer_callback(callback.get("id", ""), "Bu baholash faqat kanal egasi uchun.")
+                        continue
+                    parts = callback_data.split(":")
+                    if len(parts) == 3 and parts[0] == "rate":
+                        comment_id = parts[1]
+                        try:
+                            rating = int(parts[2])
+                        except ValueError:
+                            rating = 0
+                        if 1 <= rating <= 5:
+                            save_feedback(comment_id, rating)
+                            answer_callback(callback.get("id", ""), f"Baholash saqlandi: {rating}/5")
+                            send_telegram(
+                                callback_chat_id,
+                                f"✅ Bahoyingiz saqlandi: {rating}/5. Keyingi javoblar shu fikrga moslashtiriladi."
+                            )
+                        else:
+                            answer_callback(callback.get("id", ""), "Noto‘g‘ri baho.")
+                    else:
+                        answer_callback(callback.get("id", ""), "Noma’lum tugma.")
+                    continue
+
                 msg = update.get("message", {})
                 chat_id = str(msg.get("chat", {}).get("id", ""))
-                command = (msg.get("text") or "").strip().split()[0].lower() if msg.get("text") else ""
-                admin_id = os.getenv("TELEGRAM_ADMIN_ID", "")
+                raw_text = (msg.get("text") or "").strip()
+                command = button_commands.get(
+                    raw_text,
+                    raw_text.split()[0].lower() if raw_text else ""
+                )
                 if command == "/id":
-                    send_telegram(chat_id, f"Telegram chat ID: {chat_id}\nRender sozlamasidagi TELEGRAM_ADMIN_ID qiymati shu.")
+                    send_telegram(
+                        chat_id,
+                        f"Telegram chat ID: {chat_id}\nRender sozlamasidagi TELEGRAM_ADMIN_ID qiymati shu.",
+                        include_main_keyboard=False
+                    )
                     continue
                 if not admin_id or chat_id != admin_id:
-                    send_telegram(chat_id, "Bot boshqaruvi faqat egasi uchun. Avval /id buyrug‘i bilan ID oling va Render’da TELEGRAM_ADMIN_ID qilib saqlang.")
+                    send_telegram(
+                        chat_id,
+                        "Bot boshqaruvi faqat egasi uchun. Avval /id buyrug‘i bilan ID oling va Render’da TELEGRAM_ADMIN_ID qilib saqlang.",
+                        include_main_keyboard=False
+                    )
                     continue
                 if command in ["/start", "/help"]:
-                    send_telegram(chat_id, "AKI BLOX bot\n/status — holat\n/stats — obunachi va oxirgi video statistikasi\n/monetizatsiya — monetizatsiya mezonlari\n/pause — avtomatik javobni to‘xtatish\n/resume — davom ettirish\n/check — izohlarni hozir tekshirish")
+                    send_telegram(
+                        chat_id,
+                        "AKI BLOX boshqaruv paneli tayyor.\nPastdagi tugmalar orqali statistika, monetizatsiya, holat va izohlarni boshqaring.\nHar bir javob tarjimasi bilan keladi; 1–5 orqali baholang."
+                    )
                 elif command == "/status":
                     with state_lock:
                         enabled = auto_enabled
@@ -310,11 +492,11 @@ def telegram_loop():
                 elif command == "/pause":
                     with state_lock:
                         auto_enabled = False
-                    send_telegram(chat_id, "Avtomatik javob vaqtincha to‘xtatildi.")
+                    send_telegram(chat_id, "⏸ Avtomatik javob vaqtincha to‘xtatildi.")
                 elif command == "/resume":
                     with state_lock:
                         auto_enabled = True
-                    send_telegram(chat_id, "Avtomatik javob yoqildi.")
+                    send_telegram(chat_id, "▶️ Avtomatik javob yoqildi.")
                 elif command == "/stats":
                     try:
                         send_telegram(chat_id, channel_stats_message(False))
@@ -325,12 +507,16 @@ def telegram_loop():
                         send_telegram(chat_id, channel_stats_message(True))
                     except Exception as exc:
                         send_telegram(chat_id, f"Monetizatsiya statistikasi xatosi: {str(exc)[:300]}")
+                elif command == "/baholar":
+                    send_telegram(chat_id, feedback_stats_message())
                 elif command == "/check":
                     try:
                         count = process_comments()
                         send_telegram(chat_id, f"Tekshiruv tugadi. Yangi javoblar: {count}")
                     except Exception as exc:
                         send_telegram(chat_id, f"Tekshiruv xatosi: {str(exc)[:300]}")
+                else:
+                    send_telegram(chat_id, "Buyruq topilmadi. Pastdagi menyu tugmalaridan birini tanlang yoki /help yuboring.")
         except Exception:
             log.exception("Telegram polling error")
             time.sleep(5)
