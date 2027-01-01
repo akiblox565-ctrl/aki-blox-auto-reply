@@ -66,7 +66,7 @@ def feedback_guidance():
     with db() as conn:
         rows = conn.execute(
             "SELECT rating, reply_text FROM reply_feedback "
-            "WHERE rating IS NOT NULL ORDER BY updated_at DESC LIMIT 20"
+            "WHERE rating IS NOT NULL ORDER BY updated_at DESC LIMIT 50"
         ).fetchall()
     if not rows:
         return "There is no owner rating feedback yet. Use your best natural conversational style."
@@ -214,10 +214,10 @@ def make_reply(comment, video_title):
     guidance = feedback_guidance()
     prompt = (
         "You are the casual comment assistant for the AKI BLOX YouTube channel. "
-        "First identify the main language of the viewer comment. If it is Uzbek "
-        "(Latin or Cyrillic, including mixed comments where Uzbek is the main language), "
-        "return exactly JSON {\"skip\": true}; do not reply to Uzbek-language comments. "
-        "For all other languages, write one short reply in the same language as the viewer. "
+        "Identify the main language of the viewer comment. Reply ONLY when the comment is clearly written in Russian. "
+        "If it is Uzbek (Latin or Cyrillic), English, or any language other than Russian, return exactly JSON {\"skip\": true}. "
+        "Do not infer nationality or location; use the comment language only. "
+        "For Russian-language comments, write one short reply in natural Russian. "
         "Use natural everyday internet/street-style wording where it fits: relaxed, "
         "friendly and conversational, never forced, insulting, vulgar or disrespectful. "
         "Include one fresh, relevant, fun follow-up question. Vary the question naturally. "
@@ -267,79 +267,102 @@ def make_reply(comment, video_title):
 def process_comments():
     youtube = youtube_client()
     owner_channel_id = channel_id(youtube)
-    result = youtube.commentThreads().list(
-        part="snippet,replies",
-        allThreadsRelatedToChannelId=owner_channel_id,
-        maxResults=100,
-        order="time"
-    ).execute()
     sent = 0
-    for thread in result.get("items", []):
-        if sent >= MAX_REPLIES_PER_CYCLE:
+    page_token = None
+
+    # Walk through the channel's comment history, not just the newest 100.
+    # Up to MAX_REPLIES_PER_CYCLE are posted per poll to respect API limits.
+    while sent < MAX_REPLIES_PER_CYCLE:
+        request_args = {
+            "part": "snippet,replies",
+            "allThreadsRelatedToChannelId": owner_channel_id,
+            "maxResults": 100,
+            "order": "time"
+        }
+        if page_token:
+            request_args["pageToken"] = page_token
+        result = youtube.commentThreads().list(**request_args).execute()
+        threads = result.get("items", [])
+
+        for thread in threads:
+            if sent >= MAX_REPLIES_PER_CYCLE:
+                break
+            top = thread["snippet"]["topLevelComment"]
+            comment_id = top["id"]
+            snippet = top.get("snippet", {})
+            author_channel = snippet.get("authorChannelId", {}).get("value")
+            if author_channel == owner_channel_id or was_replied(comment_id):
+                continue
+            replies = thread.get("replies", {}).get("comments", [])
+            if any(r.get("snippet", {}).get("authorChannelId", {}).get("value") == owner_channel_id for r in replies):
+                mark_replied(comment_id)
+                continue
+
+            published_at = snippet.get("publishedAt")
+            try:
+                published_time = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+                age_seconds = (datetime.now(timezone.utc) - published_time).total_seconds()
+            except (TypeError, ValueError, AttributeError):
+                log.warning("Skipping comment %s: publishedAt is unavailable or invalid", comment_id)
+                continue
+
+            # Preserve the 12-hour rule for every comment, including historical backlog.
+            if age_seconds < MIN_COMMENT_AGE_SECONDS:
+                continue
+
+            comment_text = (snippet.get("textDisplay") or snippet.get("textOriginal") or "").strip()
+            video_id = snippet.get("videoId")
+            if not comment_text or not video_id:
+                continue
+            video = youtube.videos().list(part="snippet", id=video_id).execute()
+            items = video.get("items", [])
+            title = items[0]["snippet"]["title"] if items else "AKI BLOX video"
+
+            result_data = make_reply(comment_text, title)
+            if not result_data:
+                # Language/quality filter decided not to reply; don't repeatedly re-check it.
+                mark_replied(comment_id)
+                continue
+
+            reply = result_data["reply"]
+            youtube.comments().insert(
+                part="snippet",
+                body={"snippet": {"parentId": comment_id, "textOriginal": reply}}
+            ).execute()
+            mark_replied(comment_id)
+            save_pending_feedback(comment_id, reply)
+            sent += 1
+            log.info("Replied to comment %s", comment_id)
+
+            admin_chat_id = os.getenv("TELEGRAM_ADMIN_ID", "")
+            if admin_chat_id:
+                author = snippet.get("authorDisplayName", "YouTube foydalanuvchisi")
+                notice = (
+                    "✅ AKI BLOX — YouTube’da javob yuborildi\n\n"
+                    f"🎬 Video: {title[:150]}\n"
+                    f"👤 Muallif: {author[:80]}\n\n"
+                    f"💬 Asl izoh:\n{comment_text[:650]}\n\n"
+                    f"🇺🇿 Izohning o‘zbekcha tarjimasi:\n{result_data['comment_uz'][:700]}\n\n"
+                    f"🤖 Bot yuborgan javob (ruscha):\n{reply[:500]}\n\n"
+                    f"🇺🇿 Javobning o‘zbekcha tarjimasi:\n{result_data['reply_uz'][:700]}\n\n"
+                    "⭐ Javob sifatini 1 dan 5 gacha baholang:"
+                )
+                rating_markup = {
+                    "inline_keyboard": [[
+                        {"text": "1 ⭐", "callback_data": f"rate:{comment_id}:1"},
+                        {"text": "2 ⭐", "callback_data": f"rate:{comment_id}:2"},
+                        {"text": "3 ⭐", "callback_data": f"rate:{comment_id}:3"},
+                        {"text": "4 ⭐", "callback_data": f"rate:{comment_id}:4"},
+                        {"text": "5 ⭐", "callback_data": f"rate:{comment_id}:5"}
+                    ]]
+                }
+                send_telegram(admin_chat_id, notice[:3900], reply_markup=rating_markup)
+            time.sleep(2)
+
+        page_token = result.get("nextPageToken")
+        if not page_token or sent >= MAX_REPLIES_PER_CYCLE:
             break
-        top = thread["snippet"]["topLevelComment"]
-        comment_id = top["id"]
-        snippet = top.get("snippet", {})
-        author_channel = snippet.get("authorChannelId", {}).get("value")
-        if author_channel == owner_channel_id or was_replied(comment_id):
-            continue
-        replies = thread.get("replies", {}).get("comments", [])
-        if any(r.get("snippet", {}).get("authorChannelId", {}).get("value") == owner_channel_id for r in replies):
-            mark_replied(comment_id)
-            continue
-        published_at = snippet.get("publishedAt")
-        try:
-            published_time = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
-            age_seconds = (datetime.now(timezone.utc) - published_time).total_seconds()
-        except (TypeError, ValueError, AttributeError):
-            log.warning("Skipping comment %s: publishedAt is unavailable or invalid", comment_id)
-            continue
-        if age_seconds < MIN_COMMENT_AGE_SECONDS:
-            continue
-        comment_text = (snippet.get("textDisplay") or snippet.get("textOriginal") or "").strip()
-        video_id = snippet.get("videoId")
-        if not comment_text or not video_id:
-            continue
-        video = youtube.videos().list(part="snippet", id=video_id).execute()
-        items = video.get("items", [])
-        title = items[0]["snippet"]["title"] if items else "AKI BLOX video"
-        result_data = make_reply(comment_text, title)
-        if not result_data:
-            mark_replied(comment_id)
-            continue
-        reply = result_data["reply"]
-        youtube.comments().insert(
-            part="snippet",
-            body={"snippet": {"parentId": comment_id, "textOriginal": reply}}
-        ).execute()
-        mark_replied(comment_id)
-        save_pending_feedback(comment_id, reply)
-        sent += 1
-        log.info("Replied to comment %s", comment_id)
-        admin_chat_id = os.getenv("TELEGRAM_ADMIN_ID", "")
-        if admin_chat_id:
-            author = snippet.get("authorDisplayName", "YouTube foydalanuvchisi")
-            notice = (
-                "✅ AKI BLOX — YouTube’da javob yuborildi\n\n"
-                f"🎬 Video: {title[:150]}\n"
-                f"👤 Muallif: {author[:80]}\n\n"
-                f"💬 Asl izoh:\n{comment_text[:650]}\n\n"
-                f"🇺🇿 Izohning o‘zbekcha tarjimasi:\n{result_data['comment_uz'][:700]}\n\n"
-                f"🤖 Bot yuborgan javob:\n{reply[:500]}\n\n"
-                f"🇺🇿 Javobning o‘zbekcha tarjimasi:\n{result_data['reply_uz'][:700]}\n\n"
-                "⭐ Javob sifatini 1 dan 5 gacha baholang:"
-            )
-            rating_markup = {
-                "inline_keyboard": [[
-                    {"text": "1 ⭐", "callback_data": f"rate:{comment_id}:1"},
-                    {"text": "2 ⭐", "callback_data": f"rate:{comment_id}:2"},
-                    {"text": "3 ⭐", "callback_data": f"rate:{comment_id}:3"},
-                    {"text": "4 ⭐", "callback_data": f"rate:{comment_id}:4"},
-                    {"text": "5 ⭐", "callback_data": f"rate:{comment_id}:5"}
-                ]]
-            }
-            send_telegram(admin_chat_id, notice[:3900], reply_markup=rating_markup)
-        time.sleep(2)
+
     return sent
 
 def main_keyboard():
