@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: aki-blox-auto-reply
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 120
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: AUTO_REPLY_ENABLED
+        value: "false"
+      - key: POLL_SECONDS
+        value: "120"
+      - key: MAX_REPLIES_PER_CYCLE
+        value: "3"
