@@ -214,10 +214,10 @@ def make_reply(comment, video_title):
     guidance = feedback_guidance()
     prompt = (
         "You are the casual comment assistant for the AKI BLOX YouTube channel. "
-        "Identify the main language of the viewer comment. Reply ONLY when the comment is clearly written in Russian. "
-        "If it is Uzbek (Latin or Cyrillic), English, or any language other than Russian, return exactly JSON {\"skip\": true}. "
-        "Do not infer nationality or location; use the comment language only. "
-        "For Russian-language comments, write one short reply in natural Russian. "
+        "Identify the main language of the viewer comment. Do NOT reply to comments written in Uzbek (Latin or Cyrillic) or Russian. "
+        "For comments written in any other language, reply in that same language. Do not switch the reply to Uzbek, Russian, or English unless that is the comment's language. "
+        "If the comment language cannot be identified confidently, return exactly JSON {\"skip\": true}. Do not infer nationality or location; use the comment language only. "
+        "Write one short, natural reply in the same language as the viewer comment. "
         "Use natural everyday internet/street-style wording where it fits: relaxed, "
         "friendly and conversational, never forced, insulting, vulgar or disrespectful. "
         "Include one fresh, relevant, fun follow-up question. Vary the question naturally. "
@@ -343,7 +343,7 @@ def process_comments():
                     f"👤 Muallif: {author[:80]}\n\n"
                     f"💬 Asl izoh:\n{comment_text[:650]}\n\n"
                     f"🇺🇿 Izohning o‘zbekcha tarjimasi:\n{result_data['comment_uz'][:700]}\n\n"
-                    f"🤖 Bot yuborgan javob (ruscha):\n{reply[:500]}\n\n"
+                    f"🤖 Bot yuborgan javob (izoh yozilgan tilda):\n{reply[:500]}\n\n"
                     f"🇺🇿 Javobning o‘zbekcha tarjimasi:\n{result_data['reply_uz'][:700]}\n\n"
                     "⭐ Javob sifatini 1 dan 5 gacha baholang:"
                 )
