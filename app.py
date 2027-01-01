@@ -1,5 +1,6 @@
 import os
 import time
+from datetime import datetime, timezone
 import threading
 import sqlite3
 import logging
@@ -18,6 +19,7 @@ app.secret_key = os.getenv("FLASK_SECRET_KEY")
 SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
 DB_PATH = os.getenv("DB_PATH", "/tmp/aki_blox_bot.sqlite3")
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "120"))
+MIN_COMMENT_AGE_SECONDS = int(os.getenv("MIN_COMMENT_AGE_SECONDS", "43200"))  # 12 hours
 MAX_REPLIES_PER_CYCLE = int(os.getenv("MAX_REPLIES_PER_CYCLE", "3"))
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
@@ -76,17 +78,109 @@ def channel_id(youtube):
         raise RuntimeError("Ulangan Google hisobida YouTube kanali topilmadi.")
     return items[0]["id"]
 
+def get_channel_overview(youtube):
+    result = youtube.channels().list(
+        part="snippet,statistics,contentDetails",
+        mine=True
+    ).execute()
+    items = result.get("items", [])
+    if not items:
+        raise RuntimeError("Ulangan YouTube kanal ma'lumotlari topilmadi.")
+    channel = items[0]
+    snippet = channel.get("snippet", {})
+    stats = channel.get("statistics", {})
+    uploads_id = channel.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+    latest_title = "Hali video topilmadi"
+    latest_views = 0
+    latest_date = ""
+    if uploads_id:
+        playlist = youtube.playlistItems().list(
+            part="snippet,contentDetails",
+            playlistId=uploads_id,
+            maxResults=1
+        ).execute()
+        entries = playlist.get("items", [])
+        if entries:
+            video_id = entries[0].get("contentDetails", {}).get("videoId")
+            latest_title = entries[0].get("snippet", {}).get("title", latest_title)
+            latest_date = entries[0].get("snippet", {}).get("publishedAt", "")
+            if video_id:
+                video_data = youtube.videos().list(
+                    part="statistics,snippet",
+                    id=video_id
+                ).execute()
+                videos = video_data.get("items", [])
+                if videos:
+                    video = videos[0]
+                    latest_title = video.get("snippet", {}).get("title", latest_title)
+                    latest_views = int(video.get("statistics", {}).get("viewCount", 0))
+    return {
+        "title": snippet.get("title", "AKI BLOX"),
+        "country": snippet.get("country", ""),
+        "subscribers": int(stats.get("subscriberCount", 0)),
+        "total_views": int(stats.get("viewCount", 0)),
+        "video_count": int(stats.get("videoCount", 0)),
+        "hidden_subscribers": bool(stats.get("hiddenSubscriberCount", False)),
+        "latest_title": latest_title,
+        "latest_views": latest_views,
+        "latest_date": latest_date,
+    }
+
+
+def channel_stats_message(monetization=False):
+    youtube = youtube_client()
+    data = get_channel_overview(youtube)
+    subscriber_text = "Yashirilgan" if data["hidden_subscribers"] else f"~{data['subscribers']:,}".replace(",", " ")
+    message = (
+        f"📊 {data['title']} — kanal statistikasi\\n\\n"
+        f"👥 Obunachilar: {subscriber_text}\\n"
+        f"👁 Jami ko‘rishlar: {data['total_views']:,}\\n".replace(",", " ")
+        + f"🎞 Ochiq videolar: {data['video_count']:,}\\n".replace(",", " ")
+        + f"🆕 Oxirgi video: {data['latest_title'][:180]}\\n"
+        + f"▶️ Oxirgi video ko‘rishlari: {data['latest_views']:,}".replace(",", " ")
+    )
+    if data["country"]:
+        message += f"\\n🌍 Kanal mamlakati: {data['country']}"
+    else:
+        message += "\\n🌍 Kanal mamlakati: ko‘rsatilmagan"
+    if monetization:
+        remaining = max(0, 1000 - data["subscribers"])
+        message += (
+            "\\n\\n🎯 Reklama monetizatsiyasi mezonlari:\\n"
+            "• 1 000 obunachi va 4 000 haqiqiy ochiq video tomosha soati (12 oy), yoki\\n"
+            "• 1 000 obunachi va 10 mln haqiqiy Shorts ko‘rish (90 kun).\\n"
+            f"📌 1 000 obunachigacha: {remaining:,} ta qolgan.".replace(",", " ")
+            + "\\n⏱ Haqiqiy soat va Shorts mezonlarini YouTube Studio → Earn bo‘limidan ko‘ring; Data API ularni aniq bermaydi."
+        )
+        if data["country"].upper() == "UZ":
+            message += (
+                "\\n⚠️ Kanal mamlakati UZ bo‘lsa, YouTube Partner Program hozirgi rasmiy qo‘llab-quvvatlanadigan "
+                "davlatlar ro‘yxatida yo‘q. Shuning uchun bu raqamlar bajarilsa ham, hozircha YPP ochilmaydi."
+            )
+        elif not data["country"]:
+            message += "\\n⚠️ Kanal mamlakati sozlanmagan yoki API'dan ko‘rinmadi; YPP mavjudligini Earn bo‘limida tekshiring."
+    message += "\\n\\n_Eslatma: YouTube API obunachilar sonini qisqartirib/yaqinlashtirib ko‘rsatishi mumkin._"
+    return message[:3900]
+
+
 def make_reply(comment, video_title):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY sozlanmagan.")
     prompt = (
-        "You are the friendly comment assistant for the AKI BLOX YouTube channel. "
-        "Write one short, natural, respectful reply in the same language as the viewer. "
-        "Keep it casual and specific to the comment. Do not claim to be the channel owner, "
-        "do not ask for personal information, do not include links, hashtags, or repeated "
-        "promotional text. If the comment is abusive, spam, contains personal data, or is "
-        "unsafe, respond with exactly SKIP. Maximum 220 characters.\\n"
+        "You are the casual comment assistant for the AKI BLOX YouTube channel. "
+        "First identify the main language of the viewer comment. If it is Uzbek "
+        "(Latin or Cyrillic, including mixed comments where Uzbek is the main language), "
+        "return exactly SKIP and do not write a reply. Do not translate Uzbek comments. "
+        "For all other languages, reply in the same language as the viewer. "
+        "Use natural everyday internet/street-style wording where it fits: relaxed, "
+        "friendly and conversational, never forced, insulting, vulgar or disrespectful. "
+        "Write one short, specific reply and include one fresh, relevant, fun follow-up "
+        "question that encourages conversation. Vary the question naturally; do not reuse "
+        "generic templates. Never ask for personal information. Do not claim to be the "
+        "channel owner, include links, hashtags or repetitive promotion. If the comment "
+        "is abusive, spam, contains personal data, or is unsafe, return exactly SKIP. "
+        "Maximum 220 characters.\\n"
         f"Video title: {video_title[:180]}\\nViewer comment: {comment[:1000]}"
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
@@ -94,7 +188,7 @@ def make_reply(comment, video_title):
         url,
         params={"key": api_key},
         json={"contents": [{"parts": [{"text": prompt}]}],
-              "generationConfig": {"temperature": 0.7, "maxOutputTokens": 120}},
+              "generationConfig": {"temperature": 0.8, "maxOutputTokens": 160}},
         timeout=30
     )
     response.raise_for_status()
@@ -126,6 +220,15 @@ def process_comments():
         replies = thread.get("replies", {}).get("comments", [])
         if any(r.get("snippet", {}).get("authorChannelId", {}).get("value") == owner_channel_id for r in replies):
             mark_replied(comment_id)
+            continue
+        published_at = snippet.get("publishedAt")
+        try:
+            published_time = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+            age_seconds = (datetime.now(timezone.utc) - published_time).total_seconds()
+        except (TypeError, ValueError, AttributeError):
+            log.warning("Skipping comment %s: publishedAt is unavailable or invalid", comment_id)
+            continue
+        if age_seconds < MIN_COMMENT_AGE_SECONDS:
             continue
         text = (snippet.get("textDisplay") or snippet.get("textOriginal") or "").strip()
         video_id = snippet.get("videoId")
@@ -199,7 +302,7 @@ def telegram_loop():
                     send_telegram(chat_id, "Bot boshqaruvi faqat egasi uchun. Avval /id buyrug‘i bilan ID oling va Render’da TELEGRAM_ADMIN_ID qilib saqlang.")
                     continue
                 if command in ["/start", "/help"]:
-                    send_telegram(chat_id, "AKI BLOX bot\\n/status — holat\\n/pause — avtomatik javobni to‘xtatish\\n/resume — davom ettirish\\n/check — izohlarni hozir tekshirish")
+                    send_telegram(chat_id, "AKI BLOX bot\\n/status — holat\\n/stats — obunachi va oxirgi video statistikasi\\n/monetizatsiya — monetizatsiya mezonlari\\n/pause — avtomatik javobni to‘xtatish\\n/resume — davom ettirish\\n/check — izohlarni hozir tekshirish")
                 elif command == "/status":
                     with state_lock:
                         enabled = auto_enabled
@@ -212,6 +315,16 @@ def telegram_loop():
                     with state_lock:
                         auto_enabled = True
                     send_telegram(chat_id, "Avtomatik javob yoqildi.")
+                elif command == "/stats":
+                    try:
+                        send_telegram(chat_id, channel_stats_message(False))
+                    except Exception as exc:
+                        send_telegram(chat_id, f"Statistika xatosi: {str(exc)[:300]}")
+                elif command in ["/monetizatsiya", "/money"]:
+                    try:
+                        send_telegram(chat_id, channel_stats_message(True))
+                    except Exception as exc:
+                        send_telegram(chat_id, f"Monetizatsiya statistikasi xatosi: {str(exc)[:300]}")
                 elif command == "/check":
                     try:
                         count = process_comments()
