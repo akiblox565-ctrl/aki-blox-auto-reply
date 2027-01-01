@@ -14,7 +14,7 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("aki-blox-bot")
 
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", "change-this-before-deploying")
+app.secret_key = os.getenv("FLASK_SECRET_KEY")
 SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
 DB_PATH = os.getenv("DB_PATH", "/tmp/aki_blox_bot.sqlite3")
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "120"))
@@ -255,6 +255,10 @@ def auth_start():
 @app.get("/auth/callback")
 def auth_callback():
     try:
+        expected_state = session.pop("oauth_state", None)
+        returned_state = request.args.get("state")
+        if not expected_state or not returned_state or returned_state != expected_state:
+            return "OAuth state tekshiruvi muvaffaqiyatsiz. /auth/start orqali qayta boshlang.", 400
         flow = oauth_flow()
         flow.fetch_token(authorization_response=request.url)
         credentials = flow.credentials
