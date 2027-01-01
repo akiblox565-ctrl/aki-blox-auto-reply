@@ -8,6 +8,8 @@ import requests
 import json
 import re
 import difflib
+import unicodedata
+from datetime import timedelta
 from flask import Flask, redirect, request, session, render_template_string
 from google_auth_oauthlib.flow import Flow
 from google.oauth2.credentials import Credentials
@@ -38,6 +40,8 @@ def db():
         "comment_id TEXT PRIMARY KEY, reply_text TEXT NOT NULL, "
         "rating INTEGER, updated_at INTEGER NOT NULL)"
     )
+    conn.execute("CREATE TABLE IF NOT EXISTS reply_analytics (comment_id TEXT PRIMARY KEY, language TEXT NOT NULL, replied_at INTEGER NOT NULL, reply_text TEXT NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS bot_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)")
     return conn
 
 def was_replied(comment_id):
@@ -62,6 +66,65 @@ def save_feedback(comment_id, rating):
             "UPDATE reply_feedback SET rating=?, updated_at=? WHERE comment_id=?",
             (rating, int(time.time()), comment_id)
         )
+
+def get_daily_limit():
+    default_limit = max(1, min(500, int(os.getenv("MAX_REPLIES_PER_DAY", "30"))))
+    with db() as conn:
+        row = conn.execute("SELECT setting_value FROM bot_settings WHERE setting_key='daily_limit'").fetchone()
+    if not row:
+        return default_limit
+    try:
+        return max(1, min(500, int(row[0])))
+    except (TypeError, ValueError):
+        return default_limit
+
+
+def set_daily_limit(value):
+    with db() as conn:
+        conn.execute("INSERT INTO bot_settings (setting_key, setting_value) VALUES ('daily_limit', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (str(value),))
+
+
+def daily_reply_count():
+    start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    with db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM reply_analytics WHERE replied_at >= ?", (int(start.timestamp()),)).fetchone()[0]
+
+
+def save_reply_analytics(comment_id, language, reply_text):
+    with db() as conn:
+        conn.execute("INSERT OR IGNORE INTO reply_analytics (comment_id, language, replied_at, reply_text) VALUES (?, ?, ?, ?)", (comment_id, (language or "unknown")[:32].lower(), int(time.time()), reply_text[:220]))
+
+
+def normalize_reply(text):
+    value = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    value = re.sub(r"https?://\\S+|www\\.\\S+", " ", value)
+    value = re.sub(r"[^\\w\\s]", " ", value, flags=re.UNICODE)
+    return re.sub(r"\\s+", " ", value).strip()
+
+
+def is_duplicate_reply(reply):
+    normalized = normalize_reply(reply)
+    if not normalized:
+        return True
+    with db() as conn:
+        recent = conn.execute("SELECT reply_text FROM reply_analytics ORDER BY replied_at DESC LIMIT 100").fetchall()
+        legacy = conn.execute("SELECT reply_text FROM reply_feedback ORDER BY updated_at DESC LIMIT 50").fetchall()
+    checked = set()
+    for (old_reply,) in recent + legacy:
+        old = normalize_reply(old_reply)
+        if not old or old in checked:
+            continue
+        checked.add(old)
+        if normalized == old:
+            return True
+        if len(normalized) >= 28 and len(old) >= 28:
+            ratio = difflib.SequenceMatcher(None, normalized, old).ratio()
+            a, b = set(normalized.split()), set(old.split())
+            overlap = len(a & b) / max(1, len(a | b))
+            if ratio >= 0.86 or (len(a) >= 5 and overlap >= 0.82):
+                return True
+    return False
+
 
 def feedback_guidance():
     with db() as conn:
@@ -223,6 +286,8 @@ def make_reply(comment, video_title):
         "If using the unknown-language fallback, output ONLY the exact English sentence stated above, with no added question or extra words. "
         "Use casual street-style internet slang in the comment language: relaxed, friendly, short and natural, like a real young creator chatting with viewers. Avoid formal or robotic wording, but never use insults, vulgarity or disrespect. "
         "Keep replies clean and suitable for a public YouTube channel: no profanity, slurs, harassment, threats, sexual content, links, hashtags or excessive emojis. "
+        "Use Street Style 2.0: natural, lively creator slang that fits the viewer's language and the actual comment; do not force slang. "
+        "Use a quick, harmless, clever joke only when it genuinely fits; avoid mockery, harsh sarcasm or jokes about identity. "
         "Vary wording and sentence openings; do not reuse canned phrases or make multiple replies sound nearly identical. Never pressure viewers to like or subscribe. "
         "Add a short casual engagement question to some replies, alternating naturally between asking whether the viewer liked the video and whether they subscribed; do not add it to every reply. Most replies should still directly react to the comment. " 
         "CRITICAL: Whenever you ask about liking or subscribing, write that question in the EXACT same language as the viewer comment, using natural casual wording/slang for that language. Never switch the engagement question to English unless the viewer comment is in English. "
@@ -232,7 +297,8 @@ def make_reply(comment, video_title):
         "Also translate the viewer's comment into natural Uzbek and translate your reply "
         "into natural Uzbek. Do not change the meaning. "
         "Return ONLY valid JSON with exactly these keys: "
-        "{\"skip\": false, \"reply\": \"...\", \"comment_uz\": \"...\", \"reply_uz\": \"...\"}. "
+        "{\"skip\": false, \"language\": \"en\", \"reply\": \"...\", \"comment_uz\": \"...\", \"reply_uz\": \"...\"}. "
+        "The language field must be the ISO 639-1 code of the original comment language (or unknown). "
         "Keep reply under 220 characters; each translation under 900 characters. "
         "No Markdown fences or extra explanation.\n"
         f"Owner feedback: {guidance}\n"
@@ -258,6 +324,7 @@ def make_reply(comment, video_title):
     if result.get("skip") is True:
         return None
     reply = str(result.get("reply", "")).strip()
+    language = str(result.get("language", "unknown")).strip().lower()[:32] or "unknown"
     comment_uz = str(result.get("comment_uz", "")).strip()
     reply_uz = str(result.get("reply_uz", "")).strip()
     if not reply or not comment_uz or not reply_uz:
@@ -267,20 +334,11 @@ def make_reply(comment, video_title):
     if re.search(r"(https?://|www\\.|#[\\w]+)", reply, flags=re.IGNORECASE):
         log.info("Skipping generated reply containing a link or hashtag.")
         return None
-    normalized = re.sub(r"[^\\w\\s]", "", reply.casefold())
-    normalized = re.sub(r"\\s+", " ", normalized).strip()
-    if normalized:
-        with db() as conn:
-            recent = conn.execute(
-                "SELECT reply_text FROM reply_feedback ORDER BY updated_at DESC LIMIT 30"
-            ).fetchall()
-        for (old_reply,) in recent:
-            old_normalized = re.sub(r"[^\\w\\s]", "", (old_reply or "").casefold())
-            old_normalized = re.sub(r"\\s+", " ", old_normalized).strip()
-            if old_normalized and difflib.SequenceMatcher(None, normalized, old_normalized).ratio() >= 0.88:
-                log.info("Skipping near-duplicate generated reply.")
-                return None
+    if is_duplicate_reply(reply):
+        log.info("Skipping duplicate or highly similar generated reply.")
+        return None
     return {
+        "language": language,
         "reply": reply[:220],
         "comment_uz": comment_uz[:900],
         "reply_uz": reply_uz[:900]
@@ -291,10 +349,14 @@ def process_comments():
     owner_channel_id = channel_id(youtube)
     sent = 0
     page_token = None
+    daily_limit = get_daily_limit()
+    daily_count = daily_reply_count()
+    if daily_count >= daily_limit:
+        log.info("Daily reply limit reached: %s/%s", daily_count, daily_limit)
+        return 0
 
-    # Walk through the channel's comment history, not just the newest 100.
-    # Up to MAX_REPLIES_PER_CYCLE are posted per poll to respect API limits.
-    while sent < MAX_REPLIES_PER_CYCLE:
+    # Walk through comment history while respecting per-cycle and daily caps.
+    while sent < MAX_REPLIES_PER_CYCLE and daily_count < daily_limit:
         request_args = {
             "part": "snippet,replies",
             "allThreadsRelatedToChannelId": owner_channel_id,
@@ -353,7 +415,9 @@ def process_comments():
             ).execute()
             mark_replied(comment_id)
             save_pending_feedback(comment_id, reply)
+            save_reply_analytics(comment_id, result_data.get("language", "unknown"), reply)
             sent += 1
+            daily_count += 1
             log.info("Replied to comment %s", comment_id)
 
             admin_chat_id = os.getenv("TELEGRAM_ADMIN_ID", "")
@@ -394,6 +458,8 @@ def main_keyboard():
             [{"text": "🟢 Holat"}, {"text": "▶️ Davom etish"}, {"text": "⏸ To‘xtatish"}],
             [{"text": "🔍 Izohlarni tekshirish"}, {"text": "⭐ Javob baholari"}],
             [{"text": "🧾 So‘nggi javoblar"}, {"text": "📅 Bugungi natija"}],
+            [{"text": "🌐 Til statistikasi"}, {"text": "📈 Haftalik hisobot"}],
+            [{"text": "⚙️ Kunlik limit"}],
             [{"text": "❓ Yordam"}]
         ],
         "is_persistent": True,
@@ -450,6 +516,44 @@ def feedback_stats_message():
     lines.append("4–5 baholar keyingi javob uslubiga namuna bo‘ladi; 1–2 baholar esa chetlab o‘tiladi.")
     return "\n".join(lines)
 
+def language_stats_message():
+    cutoff = int((datetime.now(timezone.utc) - timedelta(days=30)).timestamp())
+    with db() as conn:
+        rows = conn.execute("SELECT language, COUNT(*) FROM reply_analytics WHERE replied_at >= ? GROUP BY language ORDER BY COUNT(*) DESC", (cutoff,)).fetchall()
+    if not rows:
+        return "🌐 Hali til statistikasi uchun javoblar yig‘ilmagan."
+    names = {"en":"Inglizcha","es":"Ispancha","fr":"Fransuzcha","de":"Nemischa","pt":"Portugalcha","tr":"Turkcha","ar":"Arabcha","it":"Italyancha","ja":"Yaponcha","ko":"Koreyscha","hi":"Hindcha","unknown":"Noma’lum"}
+    total = sum(count for _, count in rows)
+    lines = ["🌐 So‘nggi 30 kun — izohlar tili", f"🧾 Jami javoblar: {total}"]
+    for language, count in rows[:15]:
+        lines.append(f"• {names.get(language, language.upper())}: {count} ta ({count * 100 / total:.1f}%)")
+    return "\\n".join(lines)[:3900]
+
+
+def activity_report_message(period):
+    now = datetime.now(timezone.utc)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "week":
+        start -= timedelta(days=start.weekday())
+        title = "Haftalik hisobot (dushanbadan, UTC)"
+    else:
+        title = "Kunlik hisobot (UTC)"
+    with db() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM reply_analytics WHERE replied_at >= ?", (int(start.timestamp()),)).fetchone()[0]
+        languages = conn.execute("SELECT language, COUNT(*) FROM reply_analytics WHERE replied_at >= ? GROUP BY language ORDER BY COUNT(*) DESC LIMIT 5", (int(start.timestamp()),)).fetchall()
+        rated = conn.execute("SELECT COUNT(*) FROM reply_feedback f JOIN reply_analytics a ON a.comment_id=f.comment_id WHERE a.replied_at >= ? AND f.rating IS NOT NULL", (int(start.timestamp()),)).fetchone()[0]
+    lines = [f"📈 AKI BLOX — {title}", f"✅ Yuborilgan javoblar: {total}", f"⭐ Baholangan javoblar: {rated}", f"⚙️ Kunlik limit: {get_daily_limit()} ta"]
+    if languages:
+        lines.append("🌐 Ko‘p uchragan tillar:")
+        lines.extend(f"• {lang.upper()}: {count} ta" for lang, count in languages)
+    return "\\n".join(lines)[:3900]
+
+
+def daily_limit_message():
+    used, limit = daily_reply_count(), get_daily_limit()
+    return f"⚙️ Kunlik javob limiti (UTC)\\nBugun: {used}/{limit} ta\\nO‘zgartirish: /setlimit 30\\nRuxsat etilgan oraliq: 1–500 ta."
+
+
 def recent_replies_message():
     with db() as conn:
         rows = conn.execute(
@@ -478,9 +582,9 @@ def today_activity_message():
             (int(start.timestamp()),)
         ).fetchone()[0]
     return (
-        "📅 Bugungi bot faoliyati (UTC bo‘yicha)\\n\\n"
-        f"✅ Yuborilgan javoblar: {count}\\n"
-        f"⭐ Baholangan javoblar: {rated}\\n"
+        "📅 Bugungi bot faoliyati (UTC bo‘yicha)\n\n"
+        f"✅ Yuborilgan javoblar: {count}\n"
+        f"⭐ Baholangan javoblar: {rated}\n"
         f"⏳ Har bir siklda ko‘pi bilan {MAX_REPLIES_PER_CYCLE} ta javob yuboriladi."
     )
 
@@ -497,6 +601,9 @@ def telegram_loop():
         "⭐ Javob baholari": "/baholar",
         "🧾 So‘nggi javoblar": "/last10",
         "📅 Bugungi natija": "/today",
+        "🌐 Til statistikasi": "/languages",
+        "📈 Haftalik hisobot": "/report_week",
+        "⚙️ Kunlik limit": "/limit",
         "❓ Yordam": "/help"
     }
     while True:
@@ -596,6 +703,25 @@ def telegram_loop():
                     send_telegram(chat_id, recent_replies_message())
                 elif command == "/today":
                     send_telegram(chat_id, today_activity_message())
+                elif command == "/languages":
+                    send_telegram(chat_id, language_stats_message())
+                elif command in ["/report", "/report_today"]:
+                    send_telegram(chat_id, activity_report_message("today"))
+                elif command == "/report_week":
+                    send_telegram(chat_id, activity_report_message("week"))
+                elif command == "/limit":
+                    send_telegram(chat_id, daily_limit_message())
+                elif command == "/setlimit":
+                    parts = raw_text.split()
+                    if len(parts) != 2 or not parts[1].isdigit():
+                        send_telegram(chat_id, "Foydalanish: /setlimit 30 (1 dan 500 gacha).")
+                    else:
+                        value = int(parts[1])
+                        if not 1 <= value <= 500:
+                            send_telegram(chat_id, "Kunlik limit 1–500 oralig‘ida bo‘lishi kerak.")
+                        else:
+                            set_daily_limit(value)
+                            send_telegram(chat_id, f"✅ Kunlik javob limiti {value} taga o‘rnatildi.")
                 elif command == "/check":
                     try:
                         count = process_comments()
