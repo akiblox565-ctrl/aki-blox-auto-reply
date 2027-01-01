@@ -145,6 +145,18 @@ def process_comments():
         mark_replied(comment_id)
         sent += 1
         log.info("Replied to comment %s", comment_id)
+        # Notify the channel owner in Telegram after YouTube confirms the reply.
+        admin_chat_id = os.getenv("TELEGRAM_ADMIN_ID", "")
+        if admin_chat_id:
+            author = snippet.get("authorDisplayName", "YouTube foydalanuvchisi")
+            notice = (
+                "✅ AKI BLOX — yangi javob yuborildi\n\n"
+                f"🎬 Video: {title[:180]}\n"
+                f"👤 Muallif: {author[:100]}\n"
+                f"💬 Izoh: {text[:900]}\n"
+                f"🤖 Bot javobi: {reply[:900]}"
+            )
+            send_telegram(admin_chat_id, notice[:3900])
         time.sleep(2)
     return sent
 
