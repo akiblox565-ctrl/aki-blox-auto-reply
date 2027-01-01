@@ -19,7 +19,7 @@ SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
 DB_PATH = os.getenv("DB_PATH", "/tmp/aki_blox_bot.sqlite3")
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "120"))
 MAX_REPLIES_PER_CYCLE = int(os.getenv("MAX_REPLIES_PER_CYCLE", "3"))
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 state_lock = threading.Lock()
 auto_enabled = os.getenv("AUTO_REPLY_ENABLED", "false").lower() == "true"
