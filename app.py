@@ -97,9 +97,9 @@ def save_reply_analytics(comment_id, language, reply_text):
 
 def normalize_reply(text):
     value = unicodedata.normalize("NFKC", str(text or "")).casefold()
-    value = re.sub(r"https?://\\S+|www\\.\\S+", " ", value)
-    value = re.sub(r"[^\\w\\s]", " ", value, flags=re.UNICODE)
-    return re.sub(r"\\s+", " ", value).strip()
+    value = re.sub(r"https?://\S+|www\.\S+", " ", value)
+    value = re.sub(r"[^\w\s]", " ", value, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", value).strip()
 
 
 def is_duplicate_reply(reply):
@@ -331,7 +331,7 @@ def make_reply(comment, video_title):
         log.warning("Gemini reply or Uzbek translation is missing; skipping safely.")
         return None
     # Skip promotional or near-duplicate replies to reduce repetitive-comment spam.
-    if re.search(r"(https?://|www\\.|#[\\w]+)", reply, flags=re.IGNORECASE):
+    if re.search(r"(https?://|www\.|#[\w]+)", reply, flags=re.IGNORECASE):
         log.info("Skipping generated reply containing a link or hashtag.")
         return None
     if is_duplicate_reply(reply):
@@ -458,8 +458,8 @@ def main_keyboard():
             [{"text": "🟢 Holat"}, {"text": "▶️ Davom etish"}, {"text": "⏸ To‘xtatish"}],
             [{"text": "🔍 Izohlarni tekshirish"}, {"text": "⭐ Javob baholari"}],
             [{"text": "🧾 So‘nggi javoblar"}, {"text": "📅 Bugungi natija"}],
-            [{"text": "🌐 Til statistikasi"}, {"text": "📈 Haftalik hisobot"}],
-            [{"text": "⚙️ Kunlik limit"}],
+            [{"text": "🌐 Til statistikasi"}, {"text": "📊 Kunlik hisobot"}],
+            [{"text": "📈 Haftalik hisobot"}, {"text": "⚙️ Kunlik limit"}],
             [{"text": "❓ Yordam"}]
         ],
         "is_persistent": True,
@@ -527,7 +527,7 @@ def language_stats_message():
     lines = ["🌐 So‘nggi 30 kun — izohlar tili", f"🧾 Jami javoblar: {total}"]
     for language, count in rows[:15]:
         lines.append(f"• {names.get(language, language.upper())}: {count} ta ({count * 100 / total:.1f}%)")
-    return "\\n".join(lines)[:3900]
+    return "\n".join(lines)[:3900]
 
 
 def activity_report_message(period):
@@ -546,12 +546,12 @@ def activity_report_message(period):
     if languages:
         lines.append("🌐 Ko‘p uchragan tillar:")
         lines.extend(f"• {lang.upper()}: {count} ta" for lang, count in languages)
-    return "\\n".join(lines)[:3900]
+    return "\n".join(lines)[:3900]
 
 
 def daily_limit_message():
     used, limit = daily_reply_count(), get_daily_limit()
-    return f"⚙️ Kunlik javob limiti (UTC)\\nBugun: {used}/{limit} ta\\nO‘zgartirish: /setlimit 30\\nRuxsat etilgan oraliq: 1–500 ta."
+    return f"⚙️ Kunlik javob limiti (UTC)\nBugun: {used}/{limit} ta\nO‘zgartirish: /setlimit 30\nRuxsat etilgan oraliq: 1–500 ta."
 
 
 def recent_replies_message():
@@ -602,6 +602,7 @@ def telegram_loop():
         "🧾 So‘nggi javoblar": "/last10",
         "📅 Bugungi natija": "/today",
         "🌐 Til statistikasi": "/languages",
+        "📊 Kunlik hisobot": "/report_today",
         "📈 Haftalik hisobot": "/report_week",
         "⚙️ Kunlik limit": "/limit",
         "❓ Yordam": "/help"
