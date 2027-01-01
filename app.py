@@ -132,34 +132,34 @@ def channel_stats_message(monetization=False):
     data = get_channel_overview(youtube)
     subscriber_text = "Yashirilgan" if data["hidden_subscribers"] else f"~{data['subscribers']:,}".replace(",", " ")
     message = (
-        f"📊 {data['title']} — kanal statistikasi\\n\\n"
-        f"👥 Obunachilar: {subscriber_text}\\n"
-        f"👁 Jami ko‘rishlar: {data['total_views']:,}\\n".replace(",", " ")
-        + f"🎞 Ochiq videolar: {data['video_count']:,}\\n".replace(",", " ")
-        + f"🆕 Oxirgi video: {data['latest_title'][:180]}\\n"
+        f"📊 {data['title']} — kanal statistikasi\n\n"
+        f"👥 Obunachilar: {subscriber_text}\n"
+        f"👁 Jami ko‘rishlar: {data['total_views']:,}\n".replace(",", " ")
+        + f"🎞 Ochiq videolar: {data['video_count']:,}\n".replace(",", " ")
+        + f"🆕 Oxirgi video: {data['latest_title'][:180]}\n"
         + f"▶️ Oxirgi video ko‘rishlari: {data['latest_views']:,}".replace(",", " ")
     )
     if data["country"]:
-        message += f"\\n🌍 Kanal mamlakati: {data['country']}"
+        message += f"\n🌍 Kanal mamlakati: {data['country']}"
     else:
-        message += "\\n🌍 Kanal mamlakati: ko‘rsatilmagan"
+        message += "\n🌍 Kanal mamlakati: ko‘rsatilmagan"
     if monetization:
         remaining = max(0, 1000 - data["subscribers"])
         message += (
-            "\\n\\n🎯 Reklama monetizatsiyasi mezonlari:\\n"
-            "• 1 000 obunachi va 4 000 haqiqiy ochiq video tomosha soati (12 oy), yoki\\n"
-            "• 1 000 obunachi va 10 mln haqiqiy Shorts ko‘rish (90 kun).\\n"
+            "\n\n🎯 Reklama monetizatsiyasi mezonlari:\n"
+            "• 1 000 obunachi va 4 000 haqiqiy ochiq video tomosha soati (12 oy), yoki\n"
+            "• 1 000 obunachi va 10 mln haqiqiy Shorts ko‘rish (90 kun).\n"
             f"📌 1 000 obunachigacha: {remaining:,} ta qolgan.".replace(",", " ")
-            + "\\n⏱ Haqiqiy soat va Shorts mezonlarini YouTube Studio → Earn bo‘limidan ko‘ring; Data API ularni aniq bermaydi."
+            + "\n⏱ Haqiqiy soat va Shorts mezonlarini YouTube Studio → Earn bo‘limidan ko‘ring; Data API ularni aniq bermaydi."
         )
         if data["country"].upper() == "UZ":
             message += (
-                "\\n⚠️ Kanal mamlakati UZ bo‘lsa, YouTube Partner Program hozirgi rasmiy qo‘llab-quvvatlanadigan "
+                "\n⚠️ Kanal mamlakati UZ bo‘lsa, YouTube Partner Program hozirgi rasmiy qo‘llab-quvvatlanadigan "
                 "davlatlar ro‘yxatida yo‘q. Shuning uchun bu raqamlar bajarilsa ham, hozircha YPP ochilmaydi."
             )
         elif not data["country"]:
-            message += "\\n⚠️ Kanal mamlakati sozlanmagan yoki API'dan ko‘rinmadi; YPP mavjudligini Earn bo‘limida tekshiring."
-    message += "\\n\\n_Eslatma: YouTube API obunachilar sonini qisqartirib/yaqinlashtirib ko‘rsatishi mumkin._"
+            message += "\n⚠️ Kanal mamlakati sozlanmagan yoki API'dan ko‘rinmadi; YPP mavjudligini Earn bo‘limida tekshiring."
+    message += "\n\n_Eslatma: YouTube API obunachilar sonini qisqartirib/yaqinlashtirib ko‘rsatishi mumkin._"
     return message[:3900]
 
 
@@ -180,8 +180,8 @@ def make_reply(comment, video_title):
         "generic templates. Never ask for personal information. Do not claim to be the "
         "channel owner, include links, hashtags or repetitive promotion. If the comment "
         "is abusive, spam, contains personal data, or is unsafe, return exactly SKIP. "
-        "Maximum 220 characters.\\n"
-        f"Video title: {video_title[:180]}\\nViewer comment: {comment[:1000]}"
+        "Maximum 220 characters.\n"
+        f"Video title: {video_title[:180]}\nViewer comment: {comment[:1000]}"
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     response = requests.post(
@@ -296,13 +296,13 @@ def telegram_loop():
                 command = (msg.get("text") or "").strip().split()[0].lower() if msg.get("text") else ""
                 admin_id = os.getenv("TELEGRAM_ADMIN_ID", "")
                 if command == "/id":
-                    send_telegram(chat_id, f"Telegram chat ID: {chat_id}\\nRender sozlamasidagi TELEGRAM_ADMIN_ID qiymati shu.")
+                    send_telegram(chat_id, f"Telegram chat ID: {chat_id}\nRender sozlamasidagi TELEGRAM_ADMIN_ID qiymati shu.")
                     continue
                 if not admin_id or chat_id != admin_id:
                     send_telegram(chat_id, "Bot boshqaruvi faqat egasi uchun. Avval /id buyrug‘i bilan ID oling va Render’da TELEGRAM_ADMIN_ID qilib saqlang.")
                     continue
                 if command in ["/start", "/help"]:
-                    send_telegram(chat_id, "AKI BLOX bot\\n/status — holat\\n/stats — obunachi va oxirgi video statistikasi\\n/monetizatsiya — monetizatsiya mezonlari\\n/pause — avtomatik javobni to‘xtatish\\n/resume — davom ettirish\\n/check — izohlarni hozir tekshirish")
+                    send_telegram(chat_id, "AKI BLOX bot\n/status — holat\n/stats — obunachi va oxirgi video statistikasi\n/monetizatsiya — monetizatsiya mezonlari\n/pause — avtomatik javobni to‘xtatish\n/resume — davom ettirish\n/check — izohlarni hozir tekshirish")
                 elif command == "/status":
                     with state_lock:
                         enabled = auto_enabled
