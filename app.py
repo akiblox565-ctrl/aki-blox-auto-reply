@@ -7,6 +7,7 @@ import logging
 import requests
 import json
 import re
+import difflib
 from flask import Flask, redirect, request, session, render_template_string
 from google_auth_oauthlib.flow import Flow
 from google.oauth2.credentials import Credentials
@@ -221,6 +222,8 @@ def make_reply(comment, video_title):
         "For a confidently identified allowed language, write one short, natural reply in that same language. "
         "If using the unknown-language fallback, output ONLY the exact English sentence stated above, with no added question or extra words. "
         "Use casual street-style internet slang in the comment language: relaxed, friendly, short and natural, like a real young creator chatting with viewers. Avoid formal or robotic wording, but never use insults, vulgarity or disrespect. "
+        "Keep replies clean and suitable for a public YouTube channel: no profanity, slurs, harassment, threats, sexual content, links, hashtags or excessive emojis. "
+        "Vary wording and sentence openings; do not reuse canned phrases or make multiple replies sound nearly identical. Never pressure viewers to like or subscribe. "
         "Do not force a question into every reply. Occasionally add a short casual engagement question, varying naturally between asking whether they liked the video and whether they subscribed; do this only sometimes, not on every comment. Most replies should directly react to the comment. "
         "Never ask for personal information. Do not claim to be the channel owner, include "
         "links, hashtags or repetitive promotion. Skip abusive, spam, personal-data or unsafe "
@@ -259,6 +262,23 @@ def make_reply(comment, video_title):
     if not reply or not comment_uz or not reply_uz:
         log.warning("Gemini reply or Uzbek translation is missing; skipping safely.")
         return None
+    # Skip promotional or near-duplicate replies to reduce repetitive-comment spam.
+    if re.search(r"(https?://|www\\.|#[\\w]+)", reply, flags=re.IGNORECASE):
+        log.info("Skipping generated reply containing a link or hashtag.")
+        return None
+    normalized = re.sub(r"[^\\w\\s]", "", reply.casefold())
+    normalized = re.sub(r"\\s+", " ", normalized).strip()
+    if normalized:
+        with db() as conn:
+            recent = conn.execute(
+                "SELECT reply_text FROM reply_feedback ORDER BY updated_at DESC LIMIT 30"
+            ).fetchall()
+        for (old_reply,) in recent:
+            old_normalized = re.sub(r"[^\\w\\s]", "", (old_reply or "").casefold())
+            old_normalized = re.sub(r"\\s+", " ", old_normalized).strip()
+            if old_normalized and difflib.SequenceMatcher(None, normalized, old_normalized).ratio() >= 0.88:
+                log.info("Skipping near-duplicate generated reply.")
+                return None
     return {
         "reply": reply[:220],
         "comment_uz": comment_uz[:900],
