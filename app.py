@@ -277,6 +277,9 @@ def start_threads():
     threading.Thread(target=telegram_loop, daemon=True).start()
     threading.Thread(target=comment_loop, daemon=True).start()
 
+# Gunicorn imports this module, so start the background pollers on import.
+# Render is configured with one worker to avoid duplicate polling loops.
+start_threads()
+
 if __name__ == "__main__":
-    start_threads()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
