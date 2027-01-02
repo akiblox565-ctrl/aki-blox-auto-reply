@@ -36,7 +36,7 @@ telegram_update_queue = queue.Queue(maxsize=500)
 comment_job_lock = threading.Lock()
 last_telegram_poll_success = 0
 telegram_poller_thread = None
-telegram_worker_thread = None
+telegram_worker_threads = []
 
 def db():
     conn = sqlite3.connect(DB_PATH)
@@ -775,6 +775,7 @@ def today_activity_message():
 
 
 def handle_telegram_update(update, button_commands):
+    global auto_enabled
     for update in [update]:
         admin_id = os.getenv("TELEGRAM_ADMIN_ID", "")
     
@@ -897,14 +898,18 @@ def handle_telegram_update(update, button_commands):
             send_telegram(chat_id, "Buyruq topilmadi. Pastdagi menyu tugmalaridan birini tanlang yoki /help yuboring.")
 
 
-def telegram_update_worker():
+def telegram_update_worker(worker_number):
     while True:
         update, button_commands = telegram_update_queue.get()
+        started = time.time()
         try:
             handle_telegram_update(update, button_commands)
         except Exception as exc:
-            log.error("Telegram update handler failed (%s).", type(exc).__name__)
+            log.error("Telegram update handler failed on worker %s (%s).", worker_number, type(exc).__name__)
         finally:
+            elapsed = round(time.time() - started, 1)
+            log.info("Telegram update processed by worker %s in %ss; queue=%s.",
+                     worker_number, elapsed, telegram_update_queue.qsize())
             telegram_update_queue.task_done()
 
 
@@ -997,6 +1002,7 @@ def home():
 @app.get("/health")
 def health():
     poller_alive = bool(telegram_poller_thread and telegram_poller_thread.is_alive())
+    workers_alive = sum(1 for worker in telegram_worker_threads if worker.is_alive())
     last_success_age = (int(time.time() - last_telegram_poll_success)
                         if last_telegram_poll_success else None)
     polling_ok = last_success_age is not None and last_success_age < 120
@@ -1004,6 +1010,7 @@ def health():
         "ok": True,
         "service": "AKI BLOX Auto Reply",
         "telegram_poller_alive": poller_alive,
+        "telegram_workers_alive": workers_alive,
         "telegram_polling_ok": polling_ok,
         "telegram_last_success_seconds_ago": last_success_age,
         "telegram_update_queue": telegram_update_queue.qsize(),
@@ -1050,12 +1057,22 @@ def auth_callback():
         return f"YouTube ulashda xato: {str(exc)[:500]}", 400
 
 def start_threads():
-    global telegram_poller_thread, telegram_worker_thread
-    telegram_worker_thread = threading.Thread(target=telegram_update_worker, daemon=True)
-    telegram_worker_thread.start()
-    telegram_poller_thread = threading.Thread(target=telegram_loop, daemon=True)
+    global telegram_poller_thread, telegram_worker_threads
+    # Multiple command workers keep /start and simple commands responsive while
+    # a slower YouTube/Gemini operation is waiting. Comment scans remain protected
+    # by comment_job_lock, so concurrent /check requests cannot run together.
+    for worker_number in range(1, 5):
+        worker = threading.Thread(
+            target=telegram_update_worker,
+            args=(worker_number,),
+            name=f"telegram-update-worker-{worker_number}",
+            daemon=True
+        )
+        worker.start()
+        telegram_worker_threads.append(worker)
+    telegram_poller_thread = threading.Thread(target=telegram_loop, daemon=True, name="telegram-poller")
     telegram_poller_thread.start()
-    threading.Thread(target=comment_loop, daemon=True).start()
+    threading.Thread(target=comment_loop, daemon=True, name="comment-loop").start()
 
 # Gunicorn imports this module, so start the background pollers on import.
 # Render is configured with one worker to avoid duplicate polling loops.
