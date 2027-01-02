@@ -271,6 +271,28 @@ def channel_stats_message(monetization=False):
     return message[:3900]
 
 
+
+def is_uzbek_comment(comment):
+    """Conservative local filter for clearly Uzbek comments (Latin and Cyrillic)."""
+    value = unicodedata.normalize("NFKC", str(comment or "")).casefold()
+    if re.search(r"[ўқғҳ]", value):
+        return True
+    if re.search(r"\\b(?:o['’ʻʼ]|g['’ʻʼ])", value):
+        return True
+    words = set(re.findall(r"[a-zа-яёʻ’ʼ]+", value))
+    uzbek_markers = {
+        "salom", "assalomu", "alaykum", "rahmat", "raxmat", "iltimos",
+        "yaxshi", "zor", "qalesan", "qalay", "qanaqa", "nima",
+        "nega", "qayerda", "qachon", "aka", "uka", "opa",
+        "boʻldi", "boldi", "boʻladi", "boladi", "emas", "uchun",
+        "men", "sen", "siz", "biz", "ular", "menga", "senga",
+        "koʻrdim", "kordim", "yoqdi", "yoqmadi", "omad", "gap",
+        "videoni", "videoingiz", "kanalingiz", "obuna", "obunachi"
+    }
+    return len(words & uzbek_markers) >= 2 or bool(
+        words & {"assalomu", "alaykum", "qalesan", "qanaqa", "qayerda", "koʻrdim", "kordim"}
+    )
+
 def make_reply(comment, video_title):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -401,6 +423,11 @@ def process_comments():
             video = youtube.videos().list(part="snippet", id=video_id).execute()
             items = video.get("items", [])
             title = items[0]["snippet"]["title"] if items else "AKI BLOX video"
+
+            if is_uzbek_comment(comment_text):
+                log.info("Skipping clearly Uzbek comment %s", comment_id)
+                mark_replied(comment_id)
+                continue
 
             result_data = make_reply(comment_text, title)
             if not result_data:
