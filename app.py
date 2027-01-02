@@ -2,6 +2,7 @@ import os
 import time
 from datetime import datetime, timezone
 import threading
+import queue
 import sqlite3
 import logging
 import requests
@@ -31,6 +32,11 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 state_lock = threading.Lock()
 auto_enabled = os.getenv("AUTO_REPLY_ENABLED", "false").lower() == "true"
 telegram_offset = 0
+telegram_update_queue = queue.Queue(maxsize=500)
+comment_job_lock = threading.Lock()
+last_telegram_poll_success = 0
+telegram_poller_thread = None
+telegram_worker_thread = None
 
 def db():
     conn = sqlite3.connect(DB_PATH)
@@ -366,7 +372,7 @@ def make_reply(comment, video_title):
         "reply_uz": reply_uz[:900]
     }
 
-def process_comments():
+def _process_comments_unlocked():
     youtube = youtube_client()
     owner_channel_id = channel_id(youtube)
     sent = 0
@@ -521,6 +527,114 @@ def process_comments():
 
     return sent
 
+
+def process_comments():
+    if not comment_job_lock.acquire(blocking=False):
+        log.info("Comment scan already running; duplicate scan request skipped.")
+        return 0
+    try:
+        return _process_comments_unlocked()
+    finally:
+        comment_job_lock.release()
+
+
+def count_pending_comments(max_pages=20):
+    """Count eligible, unanswered viewer comments (up to 2,000 threads)."""
+    youtube = youtube_client()
+    owner_id = channel_id(youtube)
+    pending = 0
+    page_token = None
+    pages = 0
+    while pages < max_pages:
+        args = {"part": "snippet,replies", "allThreadsRelatedToChannelId": owner_id,
+                "maxResults": 100, "order": "time"}
+        if page_token:
+            args["pageToken"] = page_token
+        result = youtube.commentThreads().list(**args).execute()
+        pages += 1
+        for thread in result.get("items", []):
+            top = thread.get("snippet", {}).get("topLevelComment", {})
+            root_id = top.get("id")
+            root = top.get("snippet", {})
+            if not root_id or root.get("authorChannelId", {}).get("value") == owner_id:
+                continue
+            target_id, target = root_id, root
+            if was_replied(root_id):
+                replies = thread.get("replies", {}).get("comments", [])
+                if thread.get("snippet", {}).get("totalReplyCount", 0) > len(replies):
+                    try:
+                        full = youtube.comments().list(part="snippet", parentId=root_id,
+                            maxResults=100, textFormat="plainText").execute()
+                        replies = full.get("items", replies)
+                    except Exception as exc:
+                        log.warning("Queue count could not load replies (%s).", type(exc).__name__)
+                        continue
+                owner_times = []
+                for item in replies:
+                    snippet = item.get("snippet", {})
+                    if snippet.get("authorChannelId", {}).get("value") == owner_id:
+                        try:
+                            owner_times.append(datetime.fromisoformat(
+                                snippet.get("publishedAt", "").replace("Z", "+00:00")))
+                        except (TypeError, ValueError, AttributeError):
+                            pass
+                if not owner_times:
+                    continue
+                latest_owner = max(owner_times)
+                candidates = []
+                for item in replies:
+                    snippet = item.get("snippet", {})
+                    if snippet.get("authorChannelId", {}).get("value") == owner_id:
+                        continue
+                    item_id = item.get("id")
+                    if not item_id or was_replied(item_id):
+                        continue
+                    try:
+                        stamp = datetime.fromisoformat(
+                            snippet.get("publishedAt", "").replace("Z", "+00:00"))
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                    if stamp > latest_owner:
+                        candidates.append((stamp, item_id, snippet))
+                if not candidates:
+                    continue
+                _, target_id, target = max(candidates, key=lambda item: item[0])
+            try:
+                published = datetime.fromisoformat(
+                    target.get("publishedAt", "").replace("Z", "+00:00"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if (datetime.now(timezone.utc) - published).total_seconds() < MIN_COMMENT_AGE_SECONDS:
+                continue
+            comment_text = (target.get("textDisplay") or target.get("textOriginal") or "").strip()
+            video_id = root.get("videoId") or target.get("videoId")
+            if not comment_text or not video_id or is_uzbek_comment(comment_text):
+                continue
+            pending += 1
+        page_token = result.get("nextPageToken")
+        if not page_token:
+            return pending, False
+    return pending, bool(page_token)
+
+
+def reply_queue_message():
+    today = daily_reply_count()
+    limit = get_daily_limit()
+    pending, truncated = count_pending_comments()
+    remaining_text = f"{pending}+" if truncated else str(pending)
+    message = (
+        "📊 AKI BLOX — izohlar hisoboti\\n\\n"
+        f"✅ Bugun javob berildi: {today} ta\\n"
+        f"⏳ Javob kutayotgan mos izohlar: {remaining_text} ta\\n"
+        f"⚙️ Kunlik limit: {today}/{limit}"
+    )
+    if truncated:
+        message += "\\n_Eslatma: 2 000 tagacha izoh tekshirildi; haqiqiy qoldiq bundan ko‘p bo‘lishi mumkin._"
+    if today >= limit:
+        message += "\\n🕛 Kunlik limit tugagan; navbatdagi izohlar keyingi UTC kunida davom etadi."
+    return message
+
+
 def main_keyboard():
     return {
         "keyboard": [
@@ -530,6 +644,7 @@ def main_keyboard():
             [{"text": "🧾 So‘nggi javoblar"}, {"text": "📅 Bugungi natija"}],
             [{"text": "🌐 Til statistikasi"}, {"text": "📊 Kunlik hisobot"}],
             [{"text": "📈 Haftalik hisobot"}, {"text": "⚙️ Kunlik limit"}],
+            [{"text": "📥 Javob berilgan / qolgan"}],
             [{"text": "❓ Yordam"}]
         ],
         "is_persistent": True,
@@ -659,8 +774,143 @@ def today_activity_message():
     )
 
 
+def handle_telegram_update(update, button_commands):
+    for update in [update]:
+            telegram_offset = update["update_id"] + 1
+            admin_id = os.getenv("TELEGRAM_ADMIN_ID", "")
+    
+            callback = update.get("callback_query")
+            if callback:
+                callback_message = callback.get("message") or {}
+                callback_chat_id = str(callback_message.get("chat", {}).get("id", ""))
+                callback_data = str(callback.get("data", ""))
+                if not admin_id or callback_chat_id != admin_id:
+                    answer_callback(callback.get("id", ""), "Bu baholash faqat kanal egasi uchun.")
+                    continue
+                parts = callback_data.split(":")
+                if len(parts) == 3 and parts[0] == "rate":
+                    comment_id = parts[1]
+                    try:
+                        rating = int(parts[2])
+                    except ValueError:
+                        rating = 0
+                    if 1 <= rating <= 5:
+                        save_feedback(comment_id, rating)
+                        answer_callback(callback.get("id", ""), f"Baholash saqlandi: {rating}/5")
+                        send_telegram(
+                            callback_chat_id,
+                            f"✅ Bahoyingiz saqlandi: {rating}/5. Keyingi javoblar shu fikrga moslashtiriladi."
+                        )
+                    else:
+                        answer_callback(callback.get("id", ""), "Noto‘g‘ri baho.")
+                else:
+                    answer_callback(callback.get("id", ""), "Noma’lum tugma.")
+                continue
+    
+            msg = update.get("message", {})
+            chat_id = str(msg.get("chat", {}).get("id", ""))
+            raw_text = (msg.get("text") or "").strip()
+            raw_command = raw_text.split()[0].lower() if raw_text else ""
+            # Telegram group commands may arrive as /start@BotUsername.
+            raw_command = raw_command.split("@", 1)[0]
+            command = button_commands.get(raw_text, raw_command)
+            if raw_command:
+                log.info("Telegram message received; command=%s; admin_chat_match=%s",
+                         raw_command, bool(admin_id and chat_id == admin_id))
+            if command == "/id":
+                send_telegram(
+                    chat_id,
+                    f"Telegram chat ID: {chat_id}\nRender sozlamasidagi TELEGRAM_ADMIN_ID qiymati shu.",
+                    include_main_keyboard=False
+                )
+                continue
+            if not admin_id or chat_id != admin_id:
+                send_telegram(
+                    chat_id,
+                    "Bot boshqaruvi faqat egasi uchun. Avval /id buyrug‘i bilan ID oling va Render’da TELEGRAM_ADMIN_ID qilib saqlang.",
+                    include_main_keyboard=False
+                )
+                continue
+            if command in ["/start", "/help"]:
+                send_telegram(
+                    chat_id,
+                    "AKI BLOX boshqaruv paneli tayyor.\nPastdagi tugmalar orqali statistika, monetizatsiya, holat va izohlarni boshqaring.\nHar bir javob tarjimasi bilan keladi; 1–5 orqali baholang."
+                )
+            elif command == "/status":
+                with state_lock:
+                    enabled = auto_enabled
+                send_telegram(chat_id, f"Avto-javob: {'YOQILGAN' if enabled else 'O‘CHIRILGAN'}")
+            elif command == "/pause":
+                with state_lock:
+                    auto_enabled = False
+                send_telegram(chat_id, "⏸ Avtomatik javob vaqtincha to‘xtatildi.")
+            elif command == "/resume":
+                with state_lock:
+                    auto_enabled = True
+                send_telegram(chat_id, "▶️ Avtomatik javob yoqildi.")
+            elif command == "/stats":
+                try:
+                    send_telegram(chat_id, channel_stats_message(False))
+                except Exception as exc:
+                    send_telegram(chat_id, f"Statistika xatosi: {str(exc)[:300]}")
+            elif command in ["/monetizatsiya", "/money"]:
+                try:
+                    send_telegram(chat_id, channel_stats_message(True))
+                except Exception as exc:
+                    send_telegram(chat_id, f"Monetizatsiya statistikasi xatosi: {str(exc)[:300]}")
+            elif command == "/baholar":
+                send_telegram(chat_id, feedback_stats_message())
+            elif command == "/last10":
+                send_telegram(chat_id, recent_replies_message())
+            elif command == "/today":
+                send_telegram(chat_id, today_activity_message())
+            elif command == "/languages":
+                send_telegram(chat_id, language_stats_message())
+            elif command in ["/report", "/report_today"]:
+                send_telegram(chat_id, activity_report_message("today"))
+            elif command == "/report_week":
+                send_telegram(chat_id, activity_report_message("week"))
+            elif command == "/limit":
+                send_telegram(chat_id, daily_limit_message())
+            elif command == "/queue":
+                try:
+                    send_telegram(chat_id, reply_queue_message())
+                except Exception as exc:
+                    send_telegram(chat_id, f"Izohlar hisoboti xatosi: {type(exc).__name__}")
+            elif command == "/setlimit":
+                parts = raw_text.split()
+                if len(parts) != 2 or not parts[1].isdigit():
+                    send_telegram(chat_id, "Foydalanish: /setlimit 30 (1 dan 500 gacha).")
+                else:
+                    value = int(parts[1])
+                    if not 1 <= value <= 500:
+                        send_telegram(chat_id, "Kunlik limit 1–500 oralig‘ida bo‘lishi kerak.")
+                    else:
+                        set_daily_limit(value)
+                        send_telegram(chat_id, f"✅ Kunlik javob limiti {value} taga o‘rnatildi.")
+            elif command == "/check":
+                try:
+                    count = process_comments()
+                    send_telegram(chat_id, f"Tekshiruv tugadi. Yangi javoblar: {count}")
+                except Exception as exc:
+                    send_telegram(chat_id, f"Tekshiruv xatosi: {str(exc)[:300]}")
+            else:
+                send_telegram(chat_id, "Buyruq topilmadi. Pastdagi menyu tugmalaridan birini tanlang yoki /help yuboring.")
+
+
+def telegram_update_worker():
+    while True:
+        update, button_commands = telegram_update_queue.get()
+        try:
+            handle_telegram_update(update, button_commands)
+        except Exception as exc:
+            log.error("Telegram update handler failed (%s).", type(exc).__name__)
+        finally:
+            telegram_update_queue.task_done()
+
+
 def telegram_loop():
-    global telegram_offset, auto_enabled
+    global telegram_offset, last_telegram_poll_success
     button_commands = {
         "📊 Statistika": "/stats",
         "💰 Monetizatsiya": "/monetizatsiya",
@@ -675,9 +925,11 @@ def telegram_loop():
         "📊 Kunlik hisobot": "/report_today",
         "📈 Haftalik hisobot": "/report_week",
         "⚙️ Kunlik limit": "/limit",
+        "📥 Javob berilgan / qolgan": "/queue",
         "❓ Yordam": "/help"
     }
     log.info("Telegram polling loop started.")
+    last_heartbeat = 0
     while True:
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         if not token:
@@ -690,9 +942,6 @@ def telegram_loop():
                 params={"timeout": 25, "offset": telegram_offset},
                 timeout=35
             )
-            # Telegram often returns useful JSON descriptions with HTTP 409.
-            # Parse the body before raising so logs show the real conflict reason
-            # without ever printing the bot token or the request URL.
             try:
                 data = response.json()
             except ValueError:
@@ -701,131 +950,26 @@ def telegram_loop():
                 description = str(data.get("description", f"Telegram HTTP {response.status_code}"))
                 log.error("Telegram getUpdates rejected (HTTP %s): %s", response.status_code, description)
                 if "webhook" in description.lower():
-                    log.error("Telegram polling is blocked by an active webhook. Disable the webhook for this bot, then polling can resume.")
+                    log.error("Telegram polling is blocked by an active webhook. Disable the webhook for this bot.")
                 elif "other getupdates request" in description.lower() or "terminated by other" in description.lower():
-                    log.error("Telegram polling conflict: another process is using getUpdates for this bot. Stop the other bot instance.")
+                    log.error("Telegram polling conflict: another process is using getUpdates for this bot.")
                 time.sleep(5)
                 continue
+            last_telegram_poll_success = time.time()
+            if time.time() - last_heartbeat >= 60:
+                log.info("Telegram poller heartbeat; update_queue=%s", telegram_update_queue.qsize())
+                last_heartbeat = time.time()
             for update in data.get("result", []):
+                try:
+                    telegram_update_queue.put_nowait((update, button_commands))
+                except queue.Full:
+                    log.error("Telegram update queue is full; leaving remaining updates unacknowledged.")
+                    break
                 telegram_offset = update["update_id"] + 1
-                admin_id = os.getenv("TELEGRAM_ADMIN_ID", "")
-
-                callback = update.get("callback_query")
-                if callback:
-                    callback_message = callback.get("message") or {}
-                    callback_chat_id = str(callback_message.get("chat", {}).get("id", ""))
-                    callback_data = str(callback.get("data", ""))
-                    if not admin_id or callback_chat_id != admin_id:
-                        answer_callback(callback.get("id", ""), "Bu baholash faqat kanal egasi uchun.")
-                        continue
-                    parts = callback_data.split(":")
-                    if len(parts) == 3 and parts[0] == "rate":
-                        comment_id = parts[1]
-                        try:
-                            rating = int(parts[2])
-                        except ValueError:
-                            rating = 0
-                        if 1 <= rating <= 5:
-                            save_feedback(comment_id, rating)
-                            answer_callback(callback.get("id", ""), f"Baholash saqlandi: {rating}/5")
-                            send_telegram(
-                                callback_chat_id,
-                                f"✅ Bahoyingiz saqlandi: {rating}/5. Keyingi javoblar shu fikrga moslashtiriladi."
-                            )
-                        else:
-                            answer_callback(callback.get("id", ""), "Noto‘g‘ri baho.")
-                    else:
-                        answer_callback(callback.get("id", ""), "Noma’lum tugma.")
-                    continue
-
-                msg = update.get("message", {})
-                chat_id = str(msg.get("chat", {}).get("id", ""))
-                raw_text = (msg.get("text") or "").strip()
-                raw_command = raw_text.split()[0].lower() if raw_text else ""
-                # Telegram group commands may arrive as /start@BotUsername.
-                raw_command = raw_command.split("@", 1)[0]
-                command = button_commands.get(raw_text, raw_command)
-                if raw_command:
-                    log.info("Telegram message received; command=%s; admin_chat_match=%s",
-                             raw_command, bool(admin_id and chat_id == admin_id))
-                if command == "/id":
-                    send_telegram(
-                        chat_id,
-                        f"Telegram chat ID: {chat_id}\nRender sozlamasidagi TELEGRAM_ADMIN_ID qiymati shu.",
-                        include_main_keyboard=False
-                    )
-                    continue
-                if not admin_id or chat_id != admin_id:
-                    send_telegram(
-                        chat_id,
-                        "Bot boshqaruvi faqat egasi uchun. Avval /id buyrug‘i bilan ID oling va Render’da TELEGRAM_ADMIN_ID qilib saqlang.",
-                        include_main_keyboard=False
-                    )
-                    continue
-                if command in ["/start", "/help"]:
-                    send_telegram(
-                        chat_id,
-                        "AKI BLOX boshqaruv paneli tayyor.\nPastdagi tugmalar orqali statistika, monetizatsiya, holat va izohlarni boshqaring.\nHar bir javob tarjimasi bilan keladi; 1–5 orqali baholang."
-                    )
-                elif command == "/status":
-                    with state_lock:
-                        enabled = auto_enabled
-                    send_telegram(chat_id, f"Avto-javob: {'YOQILGAN' if enabled else 'O‘CHIRILGAN'}")
-                elif command == "/pause":
-                    with state_lock:
-                        auto_enabled = False
-                    send_telegram(chat_id, "⏸ Avtomatik javob vaqtincha to‘xtatildi.")
-                elif command == "/resume":
-                    with state_lock:
-                        auto_enabled = True
-                    send_telegram(chat_id, "▶️ Avtomatik javob yoqildi.")
-                elif command == "/stats":
-                    try:
-                        send_telegram(chat_id, channel_stats_message(False))
-                    except Exception as exc:
-                        send_telegram(chat_id, f"Statistika xatosi: {str(exc)[:300]}")
-                elif command in ["/monetizatsiya", "/money"]:
-                    try:
-                        send_telegram(chat_id, channel_stats_message(True))
-                    except Exception as exc:
-                        send_telegram(chat_id, f"Monetizatsiya statistikasi xatosi: {str(exc)[:300]}")
-                elif command == "/baholar":
-                    send_telegram(chat_id, feedback_stats_message())
-                elif command == "/last10":
-                    send_telegram(chat_id, recent_replies_message())
-                elif command == "/today":
-                    send_telegram(chat_id, today_activity_message())
-                elif command == "/languages":
-                    send_telegram(chat_id, language_stats_message())
-                elif command in ["/report", "/report_today"]:
-                    send_telegram(chat_id, activity_report_message("today"))
-                elif command == "/report_week":
-                    send_telegram(chat_id, activity_report_message("week"))
-                elif command == "/limit":
-                    send_telegram(chat_id, daily_limit_message())
-                elif command == "/setlimit":
-                    parts = raw_text.split()
-                    if len(parts) != 2 or not parts[1].isdigit():
-                        send_telegram(chat_id, "Foydalanish: /setlimit 30 (1 dan 500 gacha).")
-                    else:
-                        value = int(parts[1])
-                        if not 1 <= value <= 500:
-                            send_telegram(chat_id, "Kunlik limit 1–500 oralig‘ida bo‘lishi kerak.")
-                        else:
-                            set_daily_limit(value)
-                            send_telegram(chat_id, f"✅ Kunlik javob limiti {value} taga o‘rnatildi.")
-                elif command == "/check":
-                    try:
-                        count = process_comments()
-                        send_telegram(chat_id, f"Tekshiruv tugadi. Yangi javoblar: {count}")
-                    except Exception as exc:
-                        send_telegram(chat_id, f"Tekshiruv xatosi: {str(exc)[:300]}")
-                else:
-                    send_telegram(chat_id, "Buyruq topilmadi. Pastdagi menyu tugmalaridan birini tanlang yoki /help yuboring.")
         except Exception as exc:
-            # Avoid logging request URLs: Telegram URLs contain the bot token.
             log.error("Telegram polling error (%s).", type(exc).__name__)
             time.sleep(5)
+
 
 def comment_loop():
     while True:
@@ -853,7 +997,18 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "AKI BLOX Auto Reply"}
+    poller_alive = bool(telegram_poller_thread and telegram_poller_thread.is_alive())
+    last_success_age = (int(time.time() - last_telegram_poll_success)
+                        if last_telegram_poll_success else None)
+    healthy = poller_alive and last_success_age is not None and last_success_age < 120
+    return {
+        "ok": healthy,
+        "service": "AKI BLOX Auto Reply",
+        "telegram_poller_alive": poller_alive,
+        "telegram_last_success_seconds_ago": last_success_age,
+        "telegram_update_queue": telegram_update_queue.qsize(),
+        "comment_scan_running": comment_job_lock.locked()
+    }, (200 if healthy else 503)
 
 @app.get("/auth/start")
 def auth_start():
@@ -895,7 +1050,11 @@ def auth_callback():
         return f"YouTube ulashda xato: {str(exc)[:500]}", 400
 
 def start_threads():
-    threading.Thread(target=telegram_loop, daemon=True).start()
+    global telegram_poller_thread, telegram_worker_thread
+    telegram_worker_thread = threading.Thread(target=telegram_update_worker, daemon=True)
+    telegram_worker_thread.start()
+    telegram_poller_thread = threading.Thread(target=telegram_loop, daemon=True)
+    telegram_poller_thread.start()
     threading.Thread(target=comment_loop, daemon=True).start()
 
 # Gunicorn imports this module, so start the background pollers on import.
