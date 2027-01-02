@@ -329,7 +329,7 @@ def make_reply(comment, video_title):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     response = requests.post(
         url,
-        params={"key": api_key},
+        headers={"x-goog-api-key": api_key},
         json={"contents": [{"parts": [{"text": prompt}]}],
               "generationConfig": {"temperature": 0.8, "maxOutputTokens": 500}},
         timeout=40
@@ -553,8 +553,8 @@ def send_telegram(chat_id, text, reply_markup=None, include_main_keyboard=True):
             json=payload,
             timeout=15
         ).raise_for_status()
-    except Exception:
-        log.exception("Telegram message failed")
+    except Exception as exc:
+        log.error("Telegram message failed (%s).", type(exc).__name__)
 
 def answer_callback(callback_id, text):
     token = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -566,8 +566,8 @@ def answer_callback(callback_id, text):
             json={"callback_query_id": callback_id, "text": text[:180]},
             timeout=10
         ).raise_for_status()
-    except Exception:
-        log.exception("Telegram callback answer failed")
+    except Exception as exc:
+        log.error("Telegram callback answer failed (%s).", type(exc).__name__)
 
 def feedback_stats_message():
     with db() as conn:
@@ -677,9 +677,11 @@ def telegram_loop():
         "⚙️ Kunlik limit": "/limit",
         "❓ Yordam": "/help"
     }
+    log.info("Telegram polling loop started.")
     while True:
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         if not token:
+            log.error("Telegram polling paused: TELEGRAM_BOT_TOKEN is not configured.")
             time.sleep(15)
             continue
         try:
@@ -739,10 +741,13 @@ def telegram_loop():
                 msg = update.get("message", {})
                 chat_id = str(msg.get("chat", {}).get("id", ""))
                 raw_text = (msg.get("text") or "").strip()
-                command = button_commands.get(
-                    raw_text,
-                    raw_text.split()[0].lower() if raw_text else ""
-                )
+                raw_command = raw_text.split()[0].lower() if raw_text else ""
+                # Telegram group commands may arrive as /start@BotUsername.
+                raw_command = raw_command.split("@", 1)[0]
+                command = button_commands.get(raw_text, raw_command)
+                if raw_command:
+                    log.info("Telegram message received; command=%s; admin_chat_match=%s",
+                             raw_command, bool(admin_id and chat_id == admin_id))
                 if command == "/id":
                     send_telegram(
                         chat_id,
@@ -817,8 +822,9 @@ def telegram_loop():
                         send_telegram(chat_id, f"Tekshiruv xatosi: {str(exc)[:300]}")
                 else:
                     send_telegram(chat_id, "Buyruq topilmadi. Pastdagi menyu tugmalaridan birini tanlang yoki /help yuboring.")
-        except Exception:
-            log.exception("Telegram polling error")
+        except Exception as exc:
+            # Avoid logging request URLs: Telegram URLs contain the bot token.
+            log.error("Telegram polling error (%s).", type(exc).__name__)
             time.sleep(5)
 
 def comment_loop():
@@ -831,8 +837,8 @@ def comment_loop():
         try:
             count = process_comments()
             log.info("Cycle complete: %s replies", count)
-        except Exception:
-            log.exception("Comment scan failed")
+        except Exception as exc:
+            log.error("Comment scan failed (%s).", type(exc).__name__)
 
 @app.get("/")
 def home():
