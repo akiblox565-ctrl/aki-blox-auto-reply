@@ -377,7 +377,8 @@ def process_comments():
         log.info("Daily reply limit reached: %s/%s", daily_count, daily_limit)
         return 0
 
-    # Walk through comment history while respecting per-cycle and daily caps.
+    # Reply once to each eligible top-level comment. After our first reply,
+    # only a NEW viewer reply written after our latest reply can trigger us again.
     while sent < MAX_REPLIES_PER_CYCLE and daily_count < daily_limit:
         request_args = {
             "part": "snippet,replies",
@@ -391,33 +392,75 @@ def process_comments():
         threads = result.get("items", [])
 
         for thread in threads:
-            if sent >= MAX_REPLIES_PER_CYCLE:
+            if sent >= MAX_REPLIES_PER_CYCLE or daily_count >= daily_limit:
                 break
             top = thread["snippet"]["topLevelComment"]
-            comment_id = top["id"]
-            snippet = top.get("snippet", {})
-            author_channel = snippet.get("authorChannelId", {}).get("value")
-            if author_channel == owner_channel_id or was_replied(comment_id):
-                continue
-            replies = thread.get("replies", {}).get("comments", [])
-            if any(r.get("snippet", {}).get("authorChannelId", {}).get("value") == owner_channel_id for r in replies):
-                mark_replied(comment_id)
+            root_id = top["id"]
+            root_snippet = top.get("snippet", {})
+            # Never reply to a top-level comment written by the channel owner.
+            if root_snippet.get("authorChannelId", {}).get("value") == owner_channel_id:
                 continue
 
-            published_at = snippet.get("publishedAt")
+            target_id = root_id
+            target_snippet = root_snippet
+            if was_replied(root_id):
+                # A reply has already been sent to this thread. Check for a
+                # viewer message newer than our most recent channel reply.
+                replies = thread.get("replies", {}).get("comments", [])
+                if thread.get("snippet", {}).get("totalReplyCount", 0) > len(replies):
+                    try:
+                        full = youtube.comments().list(
+                            part="snippet", parentId=root_id, maxResults=100,
+                            textFormat="plainText"
+                        ).execute()
+                        replies = full.get("items", replies)
+                    except Exception:
+                        log.exception("Could not load full replies for thread %s", root_id)
+                        continue
+
+                owner_reply_times = []
+                for item in replies:
+                    item_snippet = item.get("snippet", {})
+                    if item_snippet.get("authorChannelId", {}).get("value") == owner_channel_id:
+                        stamp = item_snippet.get("publishedAt")
+                        try:
+                            owner_reply_times.append(datetime.fromisoformat(stamp.replace("Z", "+00:00")))
+                        except (TypeError, ValueError, AttributeError):
+                            pass
+                if not owner_reply_times:
+                    continue
+                latest_owner_reply = max(owner_reply_times)
+                new_viewer_replies = []
+                for item in replies:
+                    item_snippet = item.get("snippet", {})
+                    if item_snippet.get("authorChannelId", {}).get("value") == owner_channel_id:
+                        continue
+                    item_id = item.get("id")
+                    if not item_id or was_replied(item_id):
+                        continue
+                    stamp = item_snippet.get("publishedAt")
+                    try:
+                        reply_time = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                    if reply_time > latest_owner_reply:
+                        new_viewer_replies.append((reply_time, item_id, item_snippet))
+                if not new_viewer_replies:
+                    continue
+                _, target_id, target_snippet = max(new_viewer_replies, key=lambda entry: entry[0])
+
+            published_at = target_snippet.get("publishedAt")
             try:
                 published_time = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
                 age_seconds = (datetime.now(timezone.utc) - published_time).total_seconds()
             except (TypeError, ValueError, AttributeError):
-                log.warning("Skipping comment %s: publishedAt is unavailable or invalid", comment_id)
+                log.warning("Skipping comment %s: publishedAt is unavailable or invalid", target_id)
                 continue
-
-            # Preserve the 12-hour rule for every comment, including historical backlog.
             if age_seconds < MIN_COMMENT_AGE_SECONDS:
                 continue
 
-            comment_text = (snippet.get("textDisplay") or snippet.get("textOriginal") or "").strip()
-            video_id = snippet.get("videoId")
+            comment_text = (target_snippet.get("textDisplay") or target_snippet.get("textOriginal") or "").strip()
+            video_id = root_snippet.get("videoId") or target_snippet.get("videoId")
             if not comment_text or not video_id:
                 continue
             video = youtube.videos().list(part="snippet", id=video_id).execute()
@@ -425,31 +468,31 @@ def process_comments():
             title = items[0]["snippet"]["title"] if items else "AKI BLOX video"
 
             if is_uzbek_comment(comment_text):
-                log.info("Skipping clearly Uzbek comment %s", comment_id)
-                mark_replied(comment_id)
+                log.info("Skipping clearly Uzbek comment %s", target_id)
+                mark_replied(target_id)
                 continue
 
             result_data = make_reply(comment_text, title)
             if not result_data:
-                # Language/quality filter decided not to reply; don't repeatedly re-check it.
-                mark_replied(comment_id)
+                mark_replied(target_id)
                 continue
 
             reply = result_data["reply"]
+            # YouTube replies always attach to the thread's top-level comment.
             youtube.comments().insert(
                 part="snippet",
-                body={"snippet": {"parentId": comment_id, "textOriginal": reply}}
+                body={"snippet": {"parentId": root_id, "textOriginal": reply}}
             ).execute()
-            mark_replied(comment_id)
-            save_pending_feedback(comment_id, reply)
-            save_reply_analytics(comment_id, result_data.get("language", "unknown"), reply)
+            mark_replied(target_id)
+            save_pending_feedback(target_id, reply)
+            save_reply_analytics(target_id, result_data.get("language", "unknown"), reply)
             sent += 1
             daily_count += 1
-            log.info("Replied to comment %s", comment_id)
+            log.info("Replied to comment %s in thread %s", target_id, root_id)
 
             admin_chat_id = os.getenv("TELEGRAM_ADMIN_ID", "")
             if admin_chat_id:
-                author = snippet.get("authorDisplayName", "YouTube foydalanuvchisi")
+                author = target_snippet.get("authorDisplayName", "YouTube foydalanuvchisi")
                 notice = (
                     "✅ AKI BLOX — YouTube’da javob yuborildi\n\n"
                     f"🎬 Video: {title[:150]}\n"
@@ -462,11 +505,11 @@ def process_comments():
                 )
                 rating_markup = {
                     "inline_keyboard": [[
-                        {"text": "1 ⭐", "callback_data": f"rate:{comment_id}:1"},
-                        {"text": "2 ⭐", "callback_data": f"rate:{comment_id}:2"},
-                        {"text": "3 ⭐", "callback_data": f"rate:{comment_id}:3"},
-                        {"text": "4 ⭐", "callback_data": f"rate:{comment_id}:4"},
-                        {"text": "5 ⭐", "callback_data": f"rate:{comment_id}:5"}
+                        {"text": "1 ⭐", "callback_data": f"rate:{target_id}:1"},
+                        {"text": "2 ⭐", "callback_data": f"rate:{target_id}:2"},
+                        {"text": "3 ⭐", "callback_data": f"rate:{target_id}:3"},
+                        {"text": "4 ⭐", "callback_data": f"rate:{target_id}:4"},
+                        {"text": "5 ⭐", "callback_data": f"rate:{target_id}:5"}
                     ]]
                 }
                 send_telegram(admin_chat_id, notice[:3900], reply_markup=rating_markup)
