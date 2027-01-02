@@ -640,11 +640,20 @@ def telegram_loop():
             time.sleep(15)
             continue
         try:
-            data = requests.get(
+            response = requests.get(
                 f"https://api.telegram.org/bot{token}/getUpdates",
                 params={"timeout": 25, "offset": telegram_offset},
                 timeout=35
-            ).json()
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not data.get("ok"):
+                description = str(data.get("description", "Unknown Telegram API error"))
+                log.error("Telegram getUpdates rejected: %s", description)
+                if "webhook" in description.lower():
+                    log.error("Telegram polling is blocked by an active webhook. Remove the webhook in Bot API settings before polling.")
+                time.sleep(5)
+                continue
             for update in data.get("result", []):
                 telegram_offset = update["update_id"] + 1
                 admin_id = os.getenv("TELEGRAM_ADMIN_ID", "")
