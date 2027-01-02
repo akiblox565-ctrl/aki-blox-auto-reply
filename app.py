@@ -688,13 +688,20 @@ def telegram_loop():
                 params={"timeout": 25, "offset": telegram_offset},
                 timeout=35
             )
-            response.raise_for_status()
-            data = response.json()
-            if not data.get("ok"):
-                description = str(data.get("description", "Unknown Telegram API error"))
-                log.error("Telegram getUpdates rejected: %s", description)
+            # Telegram often returns useful JSON descriptions with HTTP 409.
+            # Parse the body before raising so logs show the real conflict reason
+            # without ever printing the bot token or the request URL.
+            try:
+                data = response.json()
+            except ValueError:
+                data = {}
+            if not response.ok or not data.get("ok"):
+                description = str(data.get("description", f"Telegram HTTP {response.status_code}"))
+                log.error("Telegram getUpdates rejected (HTTP %s): %s", response.status_code, description)
                 if "webhook" in description.lower():
-                    log.error("Telegram polling is blocked by an active webhook. Remove the webhook in Bot API settings before polling.")
+                    log.error("Telegram polling is blocked by an active webhook. Disable the webhook for this bot, then polling can resume.")
+                elif "other getupdates request" in description.lower() or "terminated by other" in description.lower():
+                    log.error("Telegram polling conflict: another process is using getUpdates for this bot. Stop the other bot instance.")
                 time.sleep(5)
                 continue
             for update in data.get("result", []):
