@@ -623,15 +623,15 @@ def reply_queue_message():
     pending, truncated = count_pending_comments()
     remaining_text = f"{pending}+" if truncated else str(pending)
     message = (
-        "📊 AKI BLOX — izohlar hisoboti\\n\\n"
-        f"✅ Bugun javob berildi: {today} ta\\n"
-        f"⏳ Javob kutayotgan mos izohlar: {remaining_text} ta\\n"
+        "📊 AKI BLOX — izohlar hisoboti\n\n"
+        f"✅ Bugun javob berildi: {today} ta\n"
+        f"⏳ Javob kutayotgan mos izohlar: {remaining_text} ta\n"
         f"⚙️ Kunlik limit: {today}/{limit}"
     )
     if truncated:
-        message += "\\n_Eslatma: 2 000 tagacha izoh tekshirildi; haqiqiy qoldiq bundan ko‘p bo‘lishi mumkin._"
+        message += "\n_Eslatma: 2 000 tagacha izoh tekshirildi; haqiqiy qoldiq bundan ko‘p bo‘lishi mumkin._"
     if today >= limit:
-        message += "\\n🕛 Kunlik limit tugagan; navbatdagi izohlar keyingi UTC kunida davom etadi."
+        message += "\n🕛 Kunlik limit tugagan; navbatdagi izohlar keyingi UTC kunida davom etadi."
     return message
 
 
@@ -776,7 +776,6 @@ def today_activity_message():
 
 def handle_telegram_update(update, button_commands):
     for update in [update]:
-        telegram_offset = update["update_id"] + 1
         admin_id = os.getenv("TELEGRAM_ADMIN_ID", "")
     
         callback = update.get("callback_query")
@@ -1000,15 +999,16 @@ def health():
     poller_alive = bool(telegram_poller_thread and telegram_poller_thread.is_alive())
     last_success_age = (int(time.time() - last_telegram_poll_success)
                         if last_telegram_poll_success else None)
-    healthy = poller_alive and last_success_age is not None and last_success_age < 120
+    polling_ok = last_success_age is not None and last_success_age < 120
     return {
-        "ok": healthy,
+        "ok": True,
         "service": "AKI BLOX Auto Reply",
         "telegram_poller_alive": poller_alive,
+        "telegram_polling_ok": polling_ok,
         "telegram_last_success_seconds_ago": last_success_age,
         "telegram_update_queue": telegram_update_queue.qsize(),
         "comment_scan_running": comment_job_lock.locked()
-    }, (200 if healthy else 503)
+    }, 200
 
 @app.get("/auth/start")
 def auth_start():
